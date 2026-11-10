@@ -321,6 +321,8 @@ import type {
   ExperimentalSpaceUnsubscribeInput,
   ExperimentalSpaceUnsubscribeOutput,
   ExperimentalSpaceResetOutput,
+  ExperimentalA2aCardInput,
+  ExperimentalA2aCardOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -2020,6 +2022,14 @@ const EndpointExperimentalSpaceUnsubscribe =
 const EndpointExperimentalSpaceReset = (raw: RawClient["server.experimental"]) => () =>
   preserveEffect<ExperimentalSpaceResetOutput>()(raw["space.reset"]({}).pipe(Effect.mapError(mapClientError)))
 
+const EndpointExperimentalA2aCard = (raw: RawClient["server.experimental"]) => (input?: ExperimentalA2aCardInput) =>
+  preserveEffect<ExperimentalA2aCardOutput>()(
+    raw["a2a.card"]({
+      query: { location: input?.["location"] },
+      headers: { "a2a-version": input?.["a2a-version"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
 const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
   persistentPty: {
     read: EndpointExperimentalPersistentPtyRead(raw),
@@ -2086,6 +2096,7 @@ const adaptGroupExperimental = (raw: RawClient["server.experimental"]) => ({
     unsubscribe: EndpointExperimentalSpaceUnsubscribe(raw),
     reset: EndpointExperimentalSpaceReset(raw),
   },
+  a2a: { card: EndpointExperimentalA2aCard(raw) },
 })
 
 const EndpointShellList = (raw: RawClient["server.shell"]) => (input?: ShellListInput) =>

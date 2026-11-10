@@ -1,6 +1,5 @@
 import { Event } from "@opencode/schema/event"
 import { Effect, Stream } from "effect"
-import { HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api } from "../api"
 import { EventFeed } from "../event-feed"
@@ -25,18 +24,7 @@ export const EventHandler = HttpApiBuilder.group(Api, "server.event", (handlers)
               ),
             ),
         )
-        const heartbeat = Stream.tick("15 seconds").pipe(Stream.map(() => ": heartbeat\n\n"))
-        return HttpServerResponse.stream(
-          output.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
-          {
-            contentType: "text/event-stream",
-            headers: {
-              "Cache-Control": "no-cache, no-transform",
-              "X-Accel-Buffering": "no",
-              "X-Content-Type-Options": "nosniff",
-            },
-          },
-        )
+        return EventFeed.response(output)
       }),
     )
   }),

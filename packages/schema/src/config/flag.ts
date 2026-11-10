@@ -11,6 +11,7 @@ export const registry = {
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
   artifacts: "Enable experimental artifacts backed by pluggable providers.",
+  a2a: "Serve OpenCode as an Agent2Agent (A2A) protocol agent under /api/experimental/a2a, and give agents the a2a tool for the remote A2A agents listed under `a2a.agents`.",
   console_watches:
     "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
   model_speeds:

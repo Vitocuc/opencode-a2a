@@ -1,3 +1,4 @@
+import { A2AEndpoints } from "./a2a.js"
 import { ArtifactEndpoints } from "./artifact.js"
 import { BlobEndpoints } from "./blob.js"
 import { BrowserTunnelEndpoint } from "./experimental/browser-tunnel.js"
@@ -20,4 +21,5 @@ export const ExperimentalGroup = PersistentPtyGroup.add(
   ...MachineEndpoints,
   ...PushEndpoints,
   ...SpaceEndpoints,
+  ...A2AEndpoints,
 )

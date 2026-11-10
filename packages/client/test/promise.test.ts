@@ -70,6 +70,7 @@ test("exposes every standard HTTP API group", () => {
     "machine",
     "push",
     "space",
+    "a2a",
     "migration",
     "usage",
     "flag",
@@ -77,6 +78,7 @@ test("exposes every standard HTTP API group", () => {
   ])
   expect(Object.keys(client.experimental.job)).toEqual(["list", "cancel"])
   expect(Object.keys(client.experimental.machine)).toEqual(["list", "add", "remove", "update"])
+  expect(Object.keys(client.experimental.a2a)).toEqual(["card"])
   expect(Object.keys(client.experimental.session)).toEqual([
     "stats",
     "import",
