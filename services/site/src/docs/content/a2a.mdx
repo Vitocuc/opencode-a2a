@@ -115,7 +115,7 @@ Its tools include `search_agents`, `list_agents` and `get_agent`. Each result's 
 
 Internal agents shouldn't be listed anywhere public. Run a registry MCP server inside your network instead, one that lists your agents with the same tools as the public registry: `search_agents`, `list_agents` and `get_agent`, each result with its `wellKnownURI`.
 
-One such server is [`a2a-registry-mcp`](https://github.com/Vitocuc/bsc_agents/tree/a2a-registry-mcp), its own branch of the BSC agents repository. It reads a file of card URLs, runs as one shared Docker container, and its README covers the agents file and the deployment. Everyone then adds the server's URL, like any other remote MCP server:
+One such server is the [`registry/`](https://github.com/Vitocuc/bsc_agents/tree/main/registry) folder of the BSC agents repository. It reads a file of card URLs, runs as one shared Docker container, and its README covers the agents file and the deployment. Everyone then adds the server's URL, like any other remote MCP server:
 
 ```json
 {
@@ -221,6 +221,110 @@ GET /api/experimental/a2a/card?location[directory]=/path/to/project
 ```
 
 A context is an OpenCode session, and each skill is one of the project's agents. Requests use the server password with HTTP Basic auth, which opens the whole server, so don't expose it beyond your machine.
+
+## Run the A2A build
+
+A2A lives on the `a2a-protocol` branch of [Vitocuc/opencode-a2a](https://github.com/Vitocuc/opencode-a2a), not in an OpenCode release. Run it from source, or build a binary.
+
+### From source
+
+```sh
+git clone -b a2a-protocol https://github.com/Vitocuc/opencode-a2a.git
+cd opencode-a2a && bun install
+bun run dev /path/to/project
+```
+
+A source run is a local build, so the `a2a` flag is on. Other commands go after `bun run dev` too, for example `bun run dev a2a add <url>`.
+
+### As a binary
+
+```sh
+cd packages/cli
+OPENCODE_CHANNEL=local bun run build --single --skip-install --skip-web-ui
+./dist/cli-linux-x64/bin/opencode /path/to/project
+```
+
+- `OPENCODE_CHANNEL=local` keeps the `a2a` flag on. Without it, a build takes the branch's name as its channel, where flags are off.
+- The folder is named after the platform, for example `cli-darwin-arm64` on an Apple silicon Mac.
+- Give it a name of its own, such as `alias oca=…/bin/opencode`, so an installed release stays available as `opencode`.
+
+Either way, `a2a --help` lists the `add` command when the build has A2A.
+
+## Test it
+
+### Automated tests
+
+Run each from its package folder. None of them needs the network or a real model. Remote agents are fakes or OpenCode's own A2A server, and the model is a scripted test model.
+
+| Package           | Command                           | What it covers                                                                                                            |
+| ----------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `packages/sdk`    | `bun test test/a2a.test.ts`       | The `a2a` tool against a running server, in both protocol versions, with streams, questions, `a2a_add` approval and files |
+| `packages/core`   | `bun test test/a2a-codec.test.ts` | Reading and writing A2A messages in either protocol version                                                               |
+| `packages/cli`    | `bun test test/a2a-add.test.ts`   | Reading cards, naming, headers and writing the config for `opencode a2a add`                                              |
+| `packages/server` | `bun test test/config.test.ts`    | Adding agents through the config update                                                                                   |
+
+Unset provider keys that make OpenCode look up models over the network, which the tests forbid. `GEPETO_API_KEY` is one of them:
+
+```sh
+env -u GEPETO_API_KEY bun test test/a2a.test.ts
+```
+
+### End to end with a real agent
+
+Any A2A server works. This example uses the BSC [HCA agent](https://github.com/Vitocuc/bsc_agents/tree/main/agents/hca) and the BSC registry, on one machine with the BSC VPN open. Each long-running command gets its own terminal.
+
+**1. Start the agent** on port 8001. Its README lists what it needs, such as an SSH host for hca-server and a Gepeto key:
+
+```sh
+cd bsc_agents/agents/hca && uv sync
+HCA_LOGIN_HOST=hca GEPETO_API_KEY=sk-... uv run bsc-agent serve hca_agent.agent:agent --port 8001
+```
+
+Check that it answers:
+
+```sh
+curl -s http://127.0.0.1:8001/.well-known/agent-card.json
+curl -s http://127.0.0.1:8001/health
+```
+
+**2. Start the registry** on port 8787, if you want the model to find agents. Its `agents.json` lists the HCA agent:
+
+```sh
+cd bsc_agents/registry && bun install
+bun src/main.ts agents.json --http --port 8787
+```
+
+Then add it to your config:
+
+```json title="~/.config/opencode/opencode.json"
+{
+  "mcp": {
+    "servers": {
+      "bsc-agents": { "type": "remote", "url": "http://127.0.0.1:8787/" }
+    }
+  }
+}
+```
+
+**3. Add the agent.** In OpenCode, ask the model to find it:
+
+```text
+Search the bsc-agents registry for the HCA agent and add it.
+```
+
+Or skip the registry and add it yourself:
+
+```sh
+bun run dev a2a add http://127.0.0.1:8001/
+```
+
+**4. Call it,** and allow the `a2a` permission when asked:
+
+```text
+Ask the HCA agent for the cluster status.
+```
+
+The answer comes back as `hca (completed; contextId: …, taskId: …)` with the agent's reply. A failed call names its reason. An unreachable card means the agent isn't running or the VPN is closed.
 
 ## Troubleshooting
 
