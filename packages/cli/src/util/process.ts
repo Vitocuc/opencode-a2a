@@ -7,7 +7,9 @@ export function selfCommand() {
   if (runtime !== "bun" && runtime !== "node" && runtime !== "nodejs") return [process.execPath]
   if (!entrypoint) throw new Error("Failed to resolve CLI entrypoint")
   if (runtime === "node" || runtime === "nodejs") return [process.execPath, ...nodeFlags(), entrypoint]
-  return [process.execPath, entrypoint]
+  // Bun reads the JSX preload from packages/cli/bunfig.toml only when started in that folder, and the CLI may have
+  // changed into a project folder by now, so a source run passes the preload explicitly.
+  return [process.execPath, "--preload", Bun.resolveSync("@opentui/solid/preload", import.meta.dir), entrypoint]
 }
 
 function nodeFlags() {
