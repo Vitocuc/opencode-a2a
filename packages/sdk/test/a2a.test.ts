@@ -1,13 +1,13 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
-import { LLMClient, LLMEvent } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { StreamEvent } from "@opencode/ai/effect"
+import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { OpenCode } from "@opencode/client"
 import { A2AClient } from "@opencode/core/a2a/client"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { A2ACodec } from "@opencode/core/a2a/codec"
-import { Effect, Layer, Schedule } from "effect"
+import { Effect, Schedule } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -72,7 +72,7 @@ it.live(
           models: { fetch: false },
           fs: { filewatcher: false },
         },
-        { overrides: [llmClient.replace(Layer.succeed(LLMClient.Service, llm))] },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
       )
       const query = (directory: string) => `?location[directory]=${encodeURIComponent(directory)}`
       const cardURL = `${base}/api/experimental/a2a/card${query(project)}`
@@ -315,7 +315,7 @@ it.live(
             { preconnect: fetch.preconnect },
           ),
         },
-        { overrides: [llmClient.replace(Layer.succeed(LLMClient.Service, llm))] },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
       )
       local.handler = handler
       const api = OpenCode.make({
@@ -411,7 +411,7 @@ it.live(
             { preconnect: fetch.preconnect },
           ),
         },
-        { overrides: [llmClient.replace(Layer.succeed(LLMClient.Service, llm))] },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
       )
       local.handler = handler
       const api = OpenCode.make({
@@ -568,7 +568,7 @@ it.live(
             { preconnect: fetch.preconnect },
           ),
         },
-        { overrides: [llmClient.replace(Layer.succeed(LLMClient.Service, llm))] },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
       )
       const api = OpenCode.make({
         baseUrl: base,
@@ -650,7 +650,7 @@ const serveProject = (prefix: string, llm: TestLLM.TestInterface, config: Record
         models: { fetch: false },
         fs: { filewatcher: false },
       },
-      { overrides: [llmClient.replace(Layer.succeed(LLMClient.Service, llm))] },
+      { overrides: [aiClient.replace(TestAI.layer(llm))] },
     )
     const query = `?location[directory]=${encodeURIComponent(project)}`
     yield* Effect.promise(() => handler(new Request(`${base}/api/model${query}`)).then((r) => r.json())).pipe(
@@ -736,10 +736,10 @@ it.live(
         if (JSON.stringify(request.messages).split("call-look").length - 1 >= 2)
           return TestLLM.text("Found 2: top.bit, test.bit", "answer")
         return TestLLM.toolCalls(
-          LLMEvent.textStart({ id: "look" }),
-          LLMEvent.textDelta({ id: "look", text: "Let me look at the project directory." }),
-          LLMEvent.textEnd({ id: "look" }),
-          LLMEvent.toolCall({ id: "call-look", name: "glob", input: { pattern: "*.bit" } }),
+          StreamEvent.textStart({ id: "look" }),
+          StreamEvent.textDelta({ id: "look", text: "Let me look at the project directory." }),
+          StreamEvent.textEnd({ id: "look" }),
+          StreamEvent.toolCall({ id: "call-look", name: "glob", input: { pattern: "*.bit" } }),
         )
       })
       const { handler, query } = yield* serveProject("opencode-a2a-answer-", llm)

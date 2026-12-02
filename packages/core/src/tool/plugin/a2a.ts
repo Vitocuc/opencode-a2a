@@ -88,7 +88,7 @@ export const Plugin = {
     const unreachable = new Set<string>()
     const readCards = Effect.gen(function* () {
       const entries = yield* config.entries()
-      if (!flags.resolve(entries).a2a.enabled) return
+      if (!flags.current().a2a.enabled) return
       const missing = [
         ...new Map([...configured(entries).values()].map((agent) => [agent.url, agent])).values(),
       ].filter((agent) => !targets.has(agent.url) && !unreachable.has(agent.url))
@@ -143,7 +143,7 @@ export const Plugin = {
 
     yield* ctx.tool
       .transform((editor) => {
-        if (!flags.resolve(loaded.entries).a2a.enabled) return
+        if (!flags.current().a2a.enabled) return
         const agents = configured(loaded.entries)
         editor.add({
           name: addName,
