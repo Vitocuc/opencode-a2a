@@ -3,6 +3,7 @@ export * as A2ATool from "./a2a.js"
 import path from "node:path"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
+import type { Tool } from "@opencode/schema/tool"
 import { A2A } from "@opencode/schema/a2a"
 import { ConfigA2A } from "@opencode/schema/config/a2a"
 import type { Document, Entry } from "@opencode/schema/config"
@@ -20,6 +21,7 @@ import { Permission } from "../../permission.js"
 
 export const name = "a2a"
 export const addName = "a2a_add"
+export const taskName = "a2a_task"
 export const DEFAULT_TIMEOUT_SECONDS = 600
 /** Files sent with one message go inline, so their total size is capped. */
 export const MAX_SEND_BYTES = 10 * 1024 * 1024
@@ -38,6 +40,39 @@ export const Input = Schema.Struct({
   files: Schema.Array(Schema.String).pipe(Schema.optionalKey).annotate({
     description: "Paths of files to send with the message, read like the read tool reads them; 10 MB in total",
   }),
+  wait: Schema.Boolean.pipe(Schema.optionalKey).annotate({
+    description:
+      "false to return as soon as the agent has taken the task, for a long job; follow it with the a2a_task tool. Default true: wait for the answer",
+  }),
+})
+
+export const TaskInput = Schema.Struct({
+  agent: Schema.String.annotate({ description: "Name of the remote agent, as listed in the a2a tool's description" }),
+  action: Schema.Literals(["get", "wait", "cancel", "list"]).annotate({
+    description:
+      "get: the task's current state and answer so far. wait: wait until the task finishes or needs input, then return it. cancel: ask the agent to stop the task. list: the agent's recent tasks, newest first",
+  }),
+  taskId: Schema.String.pipe(Schema.optionalKey).annotate({
+    description: "taskId from an earlier a2a or a2a_task result; required for get, wait and cancel",
+  }),
+  contextId: Schema.String.pipe(Schema.optionalKey).annotate({ description: "list: only tasks in this context" }),
+  state: A2A.State.pipe(Schema.optionalKey).annotate({ description: "list: only tasks in this state" }),
+  pageToken: Schema.String.pipe(Schema.optionalKey).annotate({
+    description: "list: nextPageToken from an earlier list result, for the next page",
+  }),
+})
+
+const TaskOutput = Schema.Struct({
+  agent: Schema.String,
+  contextId: Schema.String.pipe(Schema.optionalKey),
+  taskId: Schema.String.pipe(Schema.optionalKey),
+  state: A2A.State.pipe(Schema.optionalKey),
+  text: Schema.String.pipe(Schema.optionalKey),
+  files: Schema.Array(Schema.String).pipe(Schema.optionalKey),
+  tasks: Schema.Array(Schema.Struct({ taskId: Schema.String, contextId: Schema.String, state: A2A.State }))
+    .pipe(Schema.optionalKey)
+    .annotate({ description: "list: the tasks on this page" }),
+  nextPageToken: Schema.String.pipe(Schema.optionalKey),
 })
 
 const Output = Schema.Struct({
@@ -136,6 +171,41 @@ export const Plugin = {
         { discard: true },
       )
       return names.map((name) => path.join(folder, name))
+    })
+    // Every call to an agent, task management included, asks the a2a permission and reads the card if it isn't kept.
+    const reach = Effect.fnUntraced(function* (
+      agents: ReadonlyMap<string, ConfigA2A.Agent>,
+      agentName: string,
+      metadata: Record<string, unknown>,
+      context: Pick<Tool.Context, "sessionID" | "agent" | "messageID" | "id">,
+    ) {
+      const agent = agents.get(agentName)
+      if (!agent)
+        return yield* new A2AClient.RequestError({
+          message: `Unknown A2A agent "${agentName}". Configured: ${[...agents.keys()].join(", ")}`,
+        })
+      yield* permission.assert({
+        action: name,
+        resources: [agentName],
+        save: ["*"],
+        metadata,
+        ...Permission.invocation(context),
+      })
+      const cached = targets.get(agent.url)
+      const target = cached ?? (yield* discover({ url: agent.url, headers: agent.headers }))
+      // A card read here for the first time adds the agent's skill names to the description from now on.
+      if (!cached) {
+        targets.set(agent.url, target)
+        unreachable.delete(agent.url)
+        yield* ctx.tool.reload()
+      }
+      return { target, timeout: Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS) }
+    })
+    const answer = Effect.fnUntraced(function* (agentName: string, result: Answer) {
+      const viewed = view(agentName, result)
+      const saved = yield* save(result)
+      const output = saved.length > 0 ? { ...viewed, files: saved } : viewed
+      return { output, content: summary(output) }
     })
     // Internal plugins are not re-run on config changes, so reload the tools, and read any new agent's card.
     const loaded = yield* ConfigEntryObserver.observe(
@@ -238,26 +308,8 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
-              const agent = agents.get(input.agent)
-              if (!agent)
-                return yield* new A2AClient.RequestError({
-                  message: `Unknown A2A agent "${input.agent}". Configured: ${[...agents.keys()].join(", ")}`,
-                })
-              yield* permission.assert({
-                action: name,
-                resources: [input.agent],
-                save: ["*"],
-                metadata: input,
-                ...Permission.invocation(context),
-              })
-              const cached = targets.get(agent.url)
-              const target = cached ?? (yield* discover({ url: agent.url, headers: agent.headers }))
-              // A card read here for the first time adds the agent's skill names to the description from now on.
-              if (!cached) {
-                targets.set(agent.url, target)
-                unreachable.delete(agent.url)
-                yield* ctx.tool.reload()
-              }
+              const reached = yield* reach(agents, input.agent, input, context)
+              const target = reached.target
               // Files go through the read tool's checks, on top of the a2a permission above.
               const files = yield* Effect.forEach(input.files ?? [], (file) => access.authorizeRead(file, context))
               const sizes = yield* Effect.forEach(files, (file) =>
@@ -280,20 +332,87 @@ export const Plugin = {
                   ),
                 ),
               )
-              const result = yield* deliver(
-                target,
-                {
-                  parts: [{ type: "text", text: input.message }, ...attachments],
+              const message: A2AClient.SendInput = {
+                parts: [{ type: "text", text: input.message }, ...attachments],
+                contextId: input.contextId,
+                taskId: input.taskId,
+                acceptedOutputModes: [...new Set([...OUTPUT_MODES, ...target.card.defaultOutputModes])],
+              }
+              // Without waiting, the agent answers once it has the task, which then runs on without this call.
+              const result = yield* input.wait === false
+                ? A2AClient.send(target, { ...message, returnImmediately: true }).pipe(
+                    Effect.timeoutOrElse({
+                      duration: reached.timeout,
+                      orElse: () =>
+                        Effect.fail(
+                          new A2AClient.RequestError({ message: `${target.card.name} did not answer in time` }),
+                        ),
+                    }),
+                  )
+                : deliver(target, message, reached.timeout)
+              return yield* answer(input.agent, result)
+            }).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error }))),
+        })
+        editor.add({
+          name: taskName,
+          options: { codemode: false },
+          description: [
+            "Follow, cancel or list the tasks of a remote A2A agent from the a2a tool's list. Use it for a task started with a2a and wait: false, or one that ran out of time.",
+            "",
+            "Actions: get returns the task's state and its answer so far; wait waits until it finishes or needs input; cancel asks the agent to stop it; list shows the agent's recent tasks, newest first. Agents on A2A 0.3 can't list tasks.",
+          ].join("\n"),
+          input: TaskInput,
+          output: TaskOutput,
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const reached = yield* reach(agents, input.agent, input, context)
+              const target = reached.target
+              if (input.action === "list") {
+                const page = yield* A2AClient.list(target, {
                   contextId: input.contextId,
-                  taskId: input.taskId,
-                  acceptedOutputModes: [...new Set([...OUTPUT_MODES, ...target.card.defaultOutputModes])],
-                },
-                Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS),
-              )
-              const viewed = view(input.agent, result)
-              const saved = yield* save(result)
-              const output = saved.length > 0 ? { ...viewed, files: saved } : viewed
-              return { output, content: summary(output) }
+                  state: input.state,
+                  pageSize: LIST_PAGE_SIZE,
+                  pageToken: input.pageToken,
+                })
+                const tasks = page.tasks.map((task) => ({
+                  taskId: task.id,
+                  contextId: task.contextId,
+                  state: task.status.state,
+                }))
+                const output = {
+                  agent: input.agent,
+                  tasks,
+                  ...(page.nextPageToken ? { nextPageToken: page.nextPageToken } : {}),
+                }
+                return {
+                  output,
+                  content: [
+                    `${input.agent}: ${tasks.length === 0 ? "no tasks" : `${tasks.length} tasks`}`,
+                    ...tasks.map((task) => `- ${task.taskId} (${task.state}; contextId: ${task.contextId})`),
+                    ...(page.nextPageToken ? [`nextPageToken: ${page.nextPageToken}`] : []),
+                  ].join("\n"),
+                }
+              }
+              if (!input.taskId)
+                return yield* new A2AClient.RequestError({ message: `${input.action} needs the taskId` })
+              const id = input.taskId
+              const task = yield* Effect.gen(function* () {
+                if (input.action === "get") return yield* A2AClient.get(target, { id })
+                if (input.action === "cancel") return yield* A2AClient.cancel(target, id)
+                return yield* follow(target, id).pipe(
+                  // The caller chose not to wait for this task, so running out of time here leaves it running.
+                  Effect.timeoutOrElse({
+                    duration: reached.timeout,
+                    orElse: () =>
+                      Effect.fail(
+                        new A2AClient.RequestError({
+                          message: `${target.card.name} did not finish task ${id} in time; it is still running`,
+                        }),
+                      ),
+                  }),
+                )
+              })
+              return yield* answer(input.agent, task)
             }).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error }))),
         })
       })
@@ -342,6 +461,8 @@ function describe(
     "",
     "The remote agent cannot see this conversation, so include everything it needs in the message. To continue the same conversation, pass the contextId from an earlier result. When the result's state is input-required, answer with the same contextId and taskId.",
     "",
+    "For a long job, pass wait: false to get the taskId at once, and follow the task with the a2a_task tool.",
+    "",
     "Available agents:",
     ...list,
   ].join("\n")
@@ -382,10 +503,7 @@ function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: 
     if (streamed && ("parts" in streamed || settled(streamed))) return streamed
     if (!known.id)
       return yield* new A2AClient.RequestError({ message: `${target.card.name} ended its stream without a task` })
-    // A 0.3 resubscription doesn't start with the task, so its events aren't folded: once it ends, or if the agent
-    // refuses it, the task is read, and polled until it settles.
-    yield* A2AClient.subscribe(target, known.id).pipe(Stream.runDrain, Effect.ignore)
-    return yield* poll(target, known.id)
+    return yield* follow(target, known.id)
   })
   return wait.pipe(
     Effect.onInterrupt(() =>
@@ -403,8 +521,22 @@ function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: 
   )
 }
 
+/**
+ * Waits for a running task to settle. A card that offers streaming is subscribed to first; a 0.3 resubscription
+ * doesn't start with the task, so its events aren't kept: once it ends, or if the agent refuses it, the task is read,
+ * and polled until it settles.
+ */
+const follow = (target: A2AClient.Target, id: string) =>
+  (target.card.capabilities?.streaming
+    ? A2AClient.subscribe(target, id).pipe(Stream.runDrain, Effect.ignore)
+    : Effect.void
+  ).pipe(Effect.andThen(poll(target, id)))
+
 const poll = (target: A2AClient.Target, id: string) =>
   A2AClient.get(target, { id }).pipe(Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: settled }))
+
+/** Tasks per a2a_task list page. */
+const LIST_PAGE_SIZE = 20
 
 const settled = (task: A2ACodec.Task) =>
   A2ACodec.isTerminal(task.status.state) || A2ACodec.isInterrupted(task.status.state)

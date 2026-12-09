@@ -674,9 +674,10 @@ it.live(
   20_000,
 )
 
-// A fake streaming agent: one stream drops before its task settles, another hangs past the agent's timeout.
+// A fake streaming agent: one stream drops before its task settles, another hangs past the agent's timeout, and a
+// long job is followed with a2a_task.
 it.live(
-  "follows a dropped stream to the end, and cancels a task that runs past the timeout",
+  "follows a dropped stream, cancels a task that runs past the timeout, and manages a long job",
   () =>
     Effect.gen(function* () {
       const dir = (yield* tmpdirScoped("opencode-a2a-stream-")).path
@@ -691,7 +692,7 @@ it.live(
           }),
         )
       })
-      const seen: { method: string; params: { id?: string; configuration?: unknown } }[] = []
+      const seen: { method: string; params: { id?: string; configuration?: unknown; pageSize?: number } }[] = []
       const remote = async (request: Request) => {
         if (request.method === "GET")
           return Response.json({
@@ -712,6 +713,15 @@ it.live(
           ...(text ? { artifacts: [{ artifactId: "answer", parts: [{ text }] }] } : {}),
         })
         const events = { headers: { "content-type": "text/event-stream" } }
+        // A send that doesn't wait gets the task as soon as it exists.
+        if (body.method === "SendMessage")
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { task: task("t-long", "TASK_STATE_WORKING") } })
+        if (body.method === "ListTasks")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tasks: [task("t-long", "TASK_STATE_WORKING")], nextPageToken: "", pageSize: 20, totalSize: 1 },
+          })
         if (body.method === "SendStreamingMessage") {
           const hang = JSON.stringify(body).includes("Hang")
           const id = hang ? "t-hang" : "t-drop"
@@ -741,14 +751,26 @@ it.live(
         return Response.json({ jsonrpc: "2.0", id: body.id, result })
       }
       const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      // Each prompt runs its own script of tool calls, one per model step, then answers.
+      const scripts: Record<string, [string, Record<string, unknown>][]> = {
+        "Ask after a drop": [["a2a", { agent: "fake", message: "Answer after a drop" }]],
+        Hang: [["a2a", { agent: "fake", message: "Hang forever" }]],
+        "Long job": [
+          ["a2a", { agent: "fake", message: "Start the long job", wait: false }],
+          ["a2a_task", { agent: "fake", action: "list" }],
+          ["a2a_task", { agent: "fake", action: "wait", taskId: "t-long" }],
+          ["a2a_task", { agent: "fake", action: "cancel", taskId: "t-long" }],
+        ],
+      }
       yield* llm.serve((request) => {
         if (request.tools.length === 0) return TestLLM.text("Title", "title")
         const body = JSON.stringify(request.messages)
-        if (body.split("call-fake").length - 1 >= 2) return TestLLM.text("Done", "done")
-        return TestLLM.toolCall("call-fake", "a2a", {
-          agent: "fake",
-          message: body.includes("Hang") ? "Hang forever" : "Answer after a drop",
-        })
+        const script = Object.entries(scripts).find(([prompt]) => body.includes(prompt))?.[1] ?? []
+        // A finished step shows its ID twice: in the call and in its result.
+        const done = (body.match(/step-\d+/g) ?? []).length / 2
+        const next = script[done]
+        if (!next) return TestLLM.text("Done", "done")
+        return TestLLM.toolCall(`step-${done}`, next[0], next[1])
       })
       const handler = yield* ServerFetch.make(
         {
@@ -809,6 +831,24 @@ it.live(
         ["SendStreamingMessage", undefined],
         ["CancelTask", "t-hang"],
       ])
+
+      // A long job: started without waiting, then listed, waited for and cancelled with a2a_task.
+      seen.length = 0
+      yield* Effect.promise(() => run("Long job"))
+      const long = yield* answered
+      expect(seen.map((item) => item.method)).toEqual([
+        "SendMessage",
+        "ListTasks",
+        "SubscribeToTask",
+        "GetTask",
+        "CancelTask",
+      ])
+      expect(seen[0]?.params.configuration).toMatchObject({ returnImmediately: true })
+      expect(seen[1]?.params).toMatchObject({ pageSize: 20 })
+      expect(long).toMatch(/fake \(working; contextId: c-1, taskId: t-long\)/)
+      expect(long).toContain("- t-long (working; contextId: c-1)")
+      expect(long).toContain("Recovered answer")
+      expect(long).toMatch(/fake \(canceled; contextId: c-1, taskId: t-long\)/)
     }),
   20_000,
 )
