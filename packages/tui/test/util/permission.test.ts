@@ -34,6 +34,7 @@ test("shows the card of an A2A agent the model proposes to add", () => {
         endpoint: "https://agents.internal/translator/rpc",
         skills: ["Translate"],
         environment: ["A2A_TRANSLATOR_TOKEN"],
+        auth: "bearer",
       },
     }),
   ).toEqual({
@@ -44,8 +45,19 @@ test("shows the card of an A2A agent the model proposes to add", () => {
       "Card: https://agents.internal/translator",
       "Endpoint: https://agents.internal/translator/rpc",
       "Skills: Translate",
-      "Authentication: set A2A_TRANSLATOR_TOKEN",
+      "Authentication: bearer",
+      "Set A2A_TRANSLATOR_TOKEN",
       "It will be added to your global config.",
     ],
   })
+})
+
+test("names the authentication an A2A card asks for that OpenCode can't set up", () => {
+  expect(
+    permissionPresentation({
+      action: "a2a_add",
+      resources: ["https://agents.internal/sso"],
+      metadata: { name: "sso", url: "https://agents.internal/sso", environment: [], unsupported: ["oidc"] },
+    }).lines,
+  ).toContain("Authentication it asks for but OpenCode can't set up: oidc")
 })

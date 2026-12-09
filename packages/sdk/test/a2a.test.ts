@@ -436,6 +436,7 @@ it.live(
         if (request.tools.length === 0) return TestLLM.text("Title", "title")
         const body = JSON.stringify(request.messages)
         if (body.split("call-add").length - 1 >= 2) return TestLLM.text("Done", "done")
+        if (body.includes("Secure")) return TestLLM.toolCall("call-add", "a2a_add", { url: "http://secured.example/" })
         return TestLLM.toolCall("call-add", "a2a_add", {
           url: card,
           name: body.includes("Reject") ? "rejected" : "approved",
@@ -454,9 +455,24 @@ it.live(
           },
           models: { fetch: false },
           fs: { filewatcher: false },
-          // The proposed agent is this same server, so reading its card goes through the handler.
+          // The proposed agent is this same server, so reading its card goes through the handler, except for one
+          // agent whose card asks for an API key in a header.
           fetch: Object.assign(
-            (input: string | URL | Request, init?: RequestInit) => local.handler!(new Request(input, init)),
+            (input: string | URL | Request, init?: RequestInit) => {
+              const request = new Request(input, init)
+              if (new URL(request.url).host === "secured.example")
+                return Promise.resolve(
+                  Response.json({
+                    name: "Secured",
+                    supportedInterfaces: [
+                      { url: "http://secured.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+                    ],
+                    securitySchemes: { key: { apiKeySecurityScheme: { name: "X-API-Key", location: "header" } } },
+                    securityRequirements: [{ schemes: { key: { list: [] } } }],
+                  }),
+                )
+              return local.handler!(request)
+            },
             { preconnect: fetch.preconnect },
           ),
         },
@@ -516,6 +532,16 @@ it.live(
       const written = yield* Effect.promise(globalConfig)
       expect(written).toContain('"approved"')
       expect(written).toContain(card)
+      // A card that asks for an API key gets one read from an environment variable, in the header the card names.
+      const secured = yield* Effect.promise(() => propose("Secure agent", "once"))
+      expect(secured.metadata).toMatchObject({ name: "secured", auth: "apiKey", environment: ["A2A_SECURED_API_KEY"] })
+      const withKey = yield* Effect.promise(globalConfig)
+      expect(withKey).toContain('"X-API-Key"')
+      expect(withKey).toContain("{env:A2A_SECURED_API_KEY}")
+      expect(withKey).not.toContain("Bearer")
+      expect(JSON.stringify((yield* llm.requests()).at(-1)?.messages)).toContain(
+        "ask the user to set A2A_SECURED_API_KEY",
+      )
       // After the config reload, later requests offer the a2a tool for the added agent.
       const requests = yield* llm.requests()
       expect(requests.at(-1)?.tools.map((tool) => tool.name)).toContain("a2a")

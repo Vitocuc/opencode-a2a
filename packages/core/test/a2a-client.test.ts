@@ -1,4 +1,6 @@
 import { describe, expect } from "bun:test"
+import { AgentCard, generateAgentCardSignature } from "@a2a-js/sdk"
+import { exportJWK, generateKeyPair } from "jose"
 import { Effect, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { A2AClient } from "../src/a2a/client"
@@ -160,6 +162,115 @@ describe("A2AClient", () => {
       )
       expect(events).toHaveLength(8)
       expect(events.at(-1)).toMatchObject({ type: "status", status: { state: "completed" } })
+    }),
+  )
+
+  it.live("sends the credentials of each auth type", () =>
+    Effect.gen(function* () {
+      const agent = remote((request) =>
+        request.method === "GET"
+          ? Response.json(card10)
+          : Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } }),
+      )
+      const sent = (auth: A2AClient.Remote["auth"]) =>
+        Effect.gen(function* () {
+          agent.requests.length = 0
+          const target = yield* agent.provide(A2AClient.discover({ url: "http://echo.test", auth }))
+          yield* A2AClient.send(target, say)
+          return agent.requests.map((request) => Object.fromEntries(request.headers))
+        })
+      for (const headers of yield* sent({ type: "bearer", token: "t0k" }))
+        expect(headers.authorization).toBe("Bearer t0k")
+      for (const headers of yield* sent({ type: "basic", username: "ana", password: "s3cret" }))
+        expect(headers.authorization).toBe(`Basic ${Buffer.from("ana:s3cret").toString("base64")}`)
+      for (const headers of yield* sent({ type: "apiKey", header: "X-API-Key", key: "k3y" }))
+        expect(headers["x-api-key"]).toBe("k3y")
+    }),
+  )
+
+  it.live("fetches an OAuth2 client credentials token, keeps it, and renews it when the agent answers 401", () =>
+    Effect.gen(function* () {
+      const issued = { count: 0 }
+      const agent = remote((request) => {
+        if (request.url === "http://auth.test/token") {
+          issued.count += 1
+          return Response.json({ access_token: `token-${issued.count}`, expires_in: 3600 })
+        }
+        if (request.method === "GET") return Response.json(card10)
+        // The first token is revoked after the card is read.
+        if (request.headers.get("authorization") === "Bearer token-1") return new Response("expired", { status: 401 })
+        return Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } })
+      })
+      const target = yield* agent.provide(
+        A2AClient.discover({
+          url: "http://echo.test",
+          auth: {
+            type: "oauth2",
+            tokenUrl: "http://auth.test/token",
+            clientId: "id",
+            clientSecret: "secret",
+            scopes: ["agent:call"],
+          },
+        }),
+      )
+      yield* A2AClient.send(target, say)
+      yield* A2AClient.send(target, say)
+      const token = agent.requests.find((request) => request.url === "http://auth.test/token")!
+      expect(token.method).toBe("POST")
+      expect(token.headers.get("authorization")).toBe(`Basic ${Buffer.from("id:secret").toString("base64")}`)
+      // One token for discovery and the first send, a second after the 401, kept for the next send.
+      expect(issued.count).toBe(2)
+      expect(
+        agent.requests
+          .filter((request) => request.url === "http://echo.test/rpc")
+          .map((r) => r.headers.get("authorization")),
+      ).toEqual(["Bearer token-1", "Bearer token-2", "Bearer token-2"])
+    }),
+  )
+
+  it.live("asks for extensions and reads the extended card", () =>
+    Effect.gen(function* () {
+      const agent = remote((request) => {
+        if (request.method === "GET")
+          return Response.json({ ...card10, capabilities: { streaming: true, extendedAgentCard: true } })
+        if (request.body.method === "GetExtendedAgentCard")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: request.body.id,
+            result: { ...card10, skills: [{ id: "private", name: "Private", description: "", tags: [] }] },
+          })
+        return Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } })
+      })
+      const target = yield* agent.provide(
+        A2AClient.discover({ url: "http://echo.test", extensions: ["https://ext.test/v1"] }),
+      )
+      expect(target.card.skills.map((skill) => skill.name)).toEqual(["Private"])
+      yield* A2AClient.send(target, say)
+      expect(agent.requests.at(-1)?.headers.get("a2a-extensions")).toBe("https://ext.test/v1")
+    }),
+  )
+
+  it.live("uses an agent whose card is signed with a key from the configured set, and only then", () =>
+    Effect.gen(function* () {
+      const pair = yield* Effect.promise(() => generateKeyPair("ES256", { extractable: true }))
+      const other = yield* Effect.promise(() => generateKeyPair("ES256", { extractable: true }))
+      const sign = (key: CryptoKey) =>
+        Effect.promise(() =>
+          generateAgentCardSignature(key, { alg: "ES256", kid: "k1", typ: "JOSE" })(AgentCard.fromJSON(card10)),
+        ).pipe(Effect.map(AgentCard.toJSON))
+      const cards = { signed: yield* sign(pair.privateKey), forged: yield* sign(other.privateKey) }
+      const jwk = { ...(yield* Effect.promise(() => exportJWK(pair.publicKey))), kid: "k1" }
+      const agent = remote((request) => {
+        if (request.url === "http://keys.test/jwks.json") return Response.json({ keys: [jwk] })
+        if (request.url.endsWith("/forged.json")) return Response.json(cards.forged)
+        if (request.url.endsWith("/plain.json")) return Response.json(card10)
+        return Response.json(cards.signed)
+      })
+      const discover = (path: string) =>
+        agent.provide(A2AClient.discover({ url: `http://echo.test/${path}`, jwks: "http://keys.test/jwks.json" }))
+      expect((yield* discover("signed.json")).card.name).toBe("Echo")
+      expect((yield* discover("forged.json").pipe(Effect.flip)).message).toContain("isn't signed with a key from")
+      expect((yield* discover("plain.json").pipe(Effect.flip)).message).toContain("isn't signed with a key from")
     }),
   )
 })

@@ -39,7 +39,57 @@ test("reads the card from a base URL or an exact card URL", async () => {
 test("refuses what isn't a usable Agent Card", async () => {
   await expect(readCard(`${base}/missing.json`)).rejects.toThrow("HTTP 404")
   await expect(readCard(`${base}/not-a-card.json`)).rejects.toThrow("is not an A2A Agent Card")
-  await expect(readCard(`${base}/grpc-only.json`)).rejects.toThrow("offers no JSON-RPC interface")
+  await expect(readCard(`${base}/grpc-only.json`)).rejects.toThrow("offers no JSON-RPC or HTTP+JSON interface")
+})
+
+test("proposes credentials for the first security scheme it supports, as environment references", () => {
+  // 1.0 and 0.3 shapes of the same schemes.
+  expect(ConfigA2A.proposeAuth("translator", card.securitySchemes)).toEqual({
+    auth: { type: "bearer", token: "{env:A2A_TRANSLATOR_TOKEN}" },
+    environment: ["A2A_TRANSLATOR_TOKEN"],
+    unsupported: [],
+  })
+  expect(
+    ConfigA2A.proposeAuth("my agent", {
+      sso: { type: "openIdConnect", openIdConnectUrl: "https://sso/.well-known/openid-configuration" },
+      key: { type: "apiKey", in: "header", name: "X-API-Key" },
+    }),
+  ).toEqual({
+    auth: { type: "apiKey", header: "X-API-Key", key: "{env:A2A_MY_AGENT_API_KEY}" },
+    environment: ["A2A_MY_AGENT_API_KEY"],
+    unsupported: ["sso"],
+  })
+  expect(ConfigA2A.proposeAuth("b", { basic: { httpAuthSecurityScheme: { scheme: "Basic" } } }).auth).toEqual({
+    type: "basic",
+    username: "{env:A2A_B_USERNAME}",
+    password: "{env:A2A_B_PASSWORD}",
+  })
+  expect(
+    ConfigA2A.proposeAuth("o", {
+      oauth: {
+        oauth2SecurityScheme: {
+          flows: { clientCredentials: { tokenUrl: "https://auth/token", scopes: { "agent:call": "Call" } } },
+        },
+      },
+    }),
+  ).toEqual({
+    auth: {
+      type: "oauth2",
+      tokenUrl: "https://auth/token",
+      clientId: "{env:A2A_O_CLIENT_ID}",
+      clientSecret: "{env:A2A_O_CLIENT_SECRET}",
+      scopes: ["agent:call"],
+    },
+    environment: ["A2A_O_CLIENT_ID", "A2A_O_CLIENT_SECRET"],
+    unsupported: [],
+  })
+  // A key in a query parameter, and an OAuth2 flow that needs a person to sign in, aren't supported.
+  expect(
+    ConfigA2A.proposeAuth("x", {
+      query: { apiKeySecurityScheme: { name: "key", location: "query" } },
+      code: { type: "oauth2", flows: { authorizationCode: { authorizationUrl: "a", tokenUrl: "t", scopes: {} } } },
+    }),
+  ).toEqual({ auth: undefined, environment: [], unsupported: ["query", "code"] })
 })
 
 test("names the agent after its card", () => {

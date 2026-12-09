@@ -1,7 +1,37 @@
 export * as ConfigA2A from "./a2a.js"
 
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { optional, PositiveInt } from "../schema.js"
+
+const secret = (description: string) =>
+  Schema.String.annotate({ description: `${description}. Write it as an {env:VAR} reference, not the value itself` })
+
+/** Credentials for one of the security schemes an agent's card declares. */
+export const Auth = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("bearer"), token: secret("The bearer token") }),
+  Schema.Struct({
+    type: Schema.Literal("basic"),
+    username: secret("The user name"),
+    password: secret("The password"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("apiKey"),
+    header: Schema.String.annotate({ description: "The header the card names for the key, such as X-API-Key" }),
+    key: secret("The API key"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("oauth2"),
+    tokenUrl: Schema.String.annotate({ description: "The token endpoint of the card's client credentials flow" }),
+    clientId: secret("The client ID"),
+    clientSecret: secret("The client secret"),
+    scopes: Schema.Array(Schema.String).pipe(optional).annotate({ description: "Scopes to request" }),
+  }),
+]).annotate({
+  identifier: "ConfigA2A.Auth",
+  description:
+    "How to authenticate to the agent: bearer, basic, apiKey (a header) or oauth2 (client credentials, the token is fetched and renewed)",
+})
+export type Auth = typeof Auth.Type
 
 export class Agent extends Schema.Class<Agent>("ConfigA2A.Agent")({
   url: Schema.String.annotate({
@@ -12,7 +42,15 @@ export class Agent extends Schema.Class<Agent>("ConfigA2A.Agent")({
     description: "What the agent is for, shown to the model. The agent's card text is never shown in its place",
   }),
   headers: Schema.Record(Schema.String, Schema.String).pipe(optional).annotate({
-    description: "Headers sent with every request to the agent, such as Authorization",
+    description: "Headers sent with every request to the agent",
+  }),
+  auth: Auth.pipe(optional),
+  extensions: Schema.Array(Schema.String).pipe(optional).annotate({
+    description: "URIs of A2A extensions to ask the agent to use on every request",
+  }),
+  jwks: Schema.String.pipe(optional).annotate({
+    description:
+      "URL of a JSON Web Key Set you trust. When set, the agent's card must be signed with one of its keys, or the agent isn't used",
   }),
   enabled: Schema.Boolean.pipe(optional).annotate({ description: "Set to false to hide the agent (default: true)" }),
   timeout: PositiveInt.pipe(optional).annotate({
@@ -34,4 +72,80 @@ export function agentName(cardName: string) {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "agent"
   )
+}
+
+// Security schemes as cards declare them: 1.0 names the scheme's type by its member, 0.3 by a `type` field.
+const ClientCredentials = Schema.Struct({
+  tokenUrl: Schema.String,
+  scopes: Schema.Record(Schema.String, Schema.String).pipe(optional),
+})
+const Http = Schema.Struct({ scheme: Schema.String })
+const ApiKey = Schema.Struct({ name: Schema.String })
+const Scheme = Schema.Union([
+  Schema.Struct({ httpAuthSecurityScheme: Http }),
+  Schema.Struct({ type: Schema.Literal("http"), ...Http.fields }),
+  Schema.Struct({ apiKeySecurityScheme: Schema.Struct({ ...ApiKey.fields, location: Schema.String }) }),
+  Schema.Struct({ type: Schema.Literal("apiKey"), ...ApiKey.fields, in: Schema.String }),
+  Schema.Struct({
+    oauth2SecurityScheme: Schema.Struct({ flows: Schema.Struct({ clientCredentials: ClientCredentials }) }),
+  }),
+  Schema.Struct({ type: Schema.Literal("oauth2"), flows: Schema.Struct({ clientCredentials: ClientCredentials }) }),
+])
+
+/**
+ * The `auth` entry for the first security scheme in a card that OpenCode supports, with each secret as an
+ * `{env:VAR}` reference named after the agent, and the variables the user has to set. `unsupported` names the
+ * schemes it skipped, such as OpenID Connect, mutual TLS, an API key outside a header, or an OAuth2 flow that needs
+ * a person to sign in.
+ */
+export function proposeAuth(name: string, securitySchemes: Readonly<Record<string, unknown>>) {
+  const prefix = `A2A_${name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`
+  const proposals = Object.entries(securitySchemes).map(([key, value]) => ({
+    key,
+    auth: Schema.decodeUnknownOption(Scheme)(value).pipe(
+      Option.flatMap((scheme) => Option.fromUndefinedOr(authFor(prefix, scheme))),
+      Option.getOrUndefined,
+    ),
+  }))
+  const chosen = proposals.find((proposal) => proposal.auth)?.auth
+  return {
+    auth: chosen,
+    environment: chosen
+      ? Object.values(chosen).flatMap((value) =>
+          typeof value === "string" ? [...value.matchAll(/\{env:([^}]+)\}/g)].map((match) => match[1]!) : [],
+        )
+      : [],
+    unsupported: proposals.filter((proposal) => !proposal.auth).map((proposal) => proposal.key),
+  }
+}
+
+function authFor(prefix: string, scheme: typeof Scheme.Type): Auth | undefined {
+  const http =
+    "httpAuthSecurityScheme" in scheme ? scheme.httpAuthSecurityScheme : "scheme" in scheme ? scheme : undefined
+  if (http?.scheme.toLowerCase() === "bearer") return { type: "bearer", token: `{env:${prefix}_TOKEN}` }
+  if (http?.scheme.toLowerCase() === "basic")
+    return { type: "basic", username: `{env:${prefix}_USERNAME}`, password: `{env:${prefix}_PASSWORD}` }
+  const key =
+    "apiKeySecurityScheme" in scheme
+      ? { name: scheme.apiKeySecurityScheme.name, location: scheme.apiKeySecurityScheme.location }
+      : "in" in scheme
+        ? { name: scheme.name, location: scheme.in }
+        : undefined
+  if (key?.location.toLowerCase() === "header")
+    return { type: "apiKey", header: key.name, key: `{env:${prefix}_API_KEY}` }
+  const flow =
+    "oauth2SecurityScheme" in scheme
+      ? scheme.oauth2SecurityScheme.flows.clientCredentials
+      : "flows" in scheme
+        ? scheme.flows.clientCredentials
+        : undefined
+  if (!flow) return undefined
+  const scopes = Object.keys(flow.scopes ?? {})
+  return {
+    type: "oauth2",
+    tokenUrl: flow.tokenUrl,
+    clientId: `{env:${prefix}_CLIENT_ID}`,
+    clientSecret: `{env:${prefix}_CLIENT_SECRET}`,
+    ...(scopes.length > 0 ? { scopes } : {}),
+  }
 }

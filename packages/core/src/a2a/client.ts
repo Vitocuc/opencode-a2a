@@ -11,16 +11,23 @@ import {
   StreamResponse,
   SubscribeToTaskRequest,
   Task,
+  verifyAgentCardSignature,
 } from "@a2a-js/sdk"
 import {
+  type AuthenticationHandler,
   type Client,
   ClientFactory,
+  createAuthenticatingFetchWithRetry,
   DefaultAgentCardResolver,
   JsonRpcTransportFactory,
+  type RequestOptions,
   RestTransportFactory,
+  ServiceParameters,
+  withA2AExtensions,
 } from "@a2a-js/sdk/client"
 import { A2AError } from "@a2a-js/sdk/errors"
 import { A2A } from "@opencode/schema/a2a"
+import type { ConfigA2A } from "@opencode/schema/config/a2a"
 import { Effect, Schema, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { A2ACodec } from "./codec.js"
@@ -46,6 +53,12 @@ export interface Remote {
   readonly url: string
   /** Sent with every request to the agent, the card's included. */
   readonly headers?: Readonly<Record<string, string>>
+  /** Credentials for a security scheme of the card, also sent with every request. */
+  readonly auth?: ConfigA2A.Auth
+  /** URIs of A2A extensions to ask the agent to use. */
+  readonly extensions?: readonly string[]
+  /** A JSON Web Key Set URL. When set, the card must be signed with one of its keys. */
+  readonly jwks?: string
 }
 
 /** An Agent Card in the SDK's 1.0 shape; a 0.3 card is translated into it. */
@@ -60,21 +73,45 @@ export interface Target extends Remote {
   readonly version: A2ACodec.Version
 }
 
-/** Reads the remote Agent Card and connects to the interface it prefers. */
+/**
+ * Reads the remote Agent Card, checks its signature when the agent has a trusted key set, and connects to the
+ * interface it prefers. A card that offers an extended card is replaced by it when the agent answers with one.
+ */
 export const discover = Effect.fn("A2AClient.discover")(function* (
   remote: Remote,
 ): Effect.fn.Return<Target, RequestError> {
-  const resolver = new DefaultAgentCardResolver({
-    fetchImpl: wrapFetch(yield* FetchHttpClient.Fetch, remote),
-    legacyCompat,
-  })
-  const card = yield* Effect.tryPromise({
+  const fetch = yield* FetchHttpClient.Fetch
+  // One fetch for the card and the calls, so an OAuth2 token is shared between them.
+  const fetchImpl = agentFetch(fetch, remote)
+  const resolver = new DefaultAgentCardResolver({ fetchImpl, legacyCompat })
+  const resolved = yield* Effect.tryPromise({
     // A URL with a path is the card itself; a bare host gets the well-known path.
     try: () => (hasPath(remote.url) ? resolver.resolve(remote.url, "") : resolver.resolve(remote.url)),
     catch: (error) => toError(undefined, error),
   })
   // The resolver passes a 1.0 card without security schemes through as it came, so a round trip fills its defaults.
-  return yield* connect(remote, AgentCard.fromJSON(AgentCard.toJSON(card)))
+  const card = AgentCard.fromJSON(AgentCard.toJSON(resolved))
+  const jwks = remote.jwks
+  if (jwks)
+    yield* Effect.tryPromise({
+      try: () => verifyAgentCardSignature((kid) => trustedKey(fetch, jwks, kid))(card),
+      catch: (error) => toError(card.name, error),
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new RequestError({
+            message: `${card.name}: the card isn't signed with a key from ${jwks}: ${error.message}`,
+          }),
+      ),
+    )
+  const target = yield* connectWith(fetchImpl, remote, card)
+  if (!card.capabilities?.extendedAgentCard) return target
+  // The extended card may need credentials the user hasn't set yet; the public card still works without them.
+  const extended = yield* call(target, (signal) => target.client.getAgentCard(options(target, signal))).pipe(
+    Effect.map((value) => AgentCard.fromJSON(AgentCard.toJSON(value))),
+    Effect.option,
+  )
+  return extended._tag === "Some" ? { ...target, card: extended.value } : target
 })
 
 /**
@@ -84,32 +121,36 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
 export const connect: (remote: Remote, card: Card) => Effect.Effect<Target, RequestError> = Effect.fn(
   "A2AClient.connect",
 )(function* (remote, card) {
-  const fetchImpl = wrapFetch(yield* FetchHttpClient.Fetch, remote)
-  const factory = new ClientFactory({
-    transports: [
-      new JsonRpcTransportFactory({ fetchImpl, legacyCompat }),
-      new RestTransportFactory({ fetchImpl, legacyCompat }),
-    ],
-    preferredTransports: ["JSONRPC"],
-  })
-  const client = yield* Effect.tryPromise({
-    try: () => factory.createFromAgentCard(card),
-    catch: (error) => toError(card.name, error),
-  })
-  const version = client.protocolVersion.startsWith("0.") ? "0.3" : "1.0"
-  const binding = client.transport.protocolName
-  const selected = card.supportedInterfaces.filter(
-    (item) => item.protocolBinding.toUpperCase() === binding.toUpperCase(),
-  )
-  return {
-    ...remote,
-    card,
-    client,
-    endpoint: (selected.find((item) => item.protocolVersion === client.protocolVersion) ?? selected[0])?.url ?? "",
-    binding,
-    version,
-  } satisfies Target
+  return yield* connectWith(agentFetch(yield* FetchHttpClient.Fetch, remote), remote, card)
 })
+
+function connectWith(fetchImpl: typeof globalThis.fetch, remote: Remote, card: Card) {
+  return Effect.gen(function* () {
+    const factory = new ClientFactory({
+      transports: [
+        new JsonRpcTransportFactory({ fetchImpl, legacyCompat }),
+        new RestTransportFactory({ fetchImpl, legacyCompat }),
+      ],
+      preferredTransports: ["JSONRPC"],
+    })
+    const client = yield* Effect.tryPromise({
+      try: () => factory.createFromAgentCard(card),
+      catch: (error) => toError(card.name, error),
+    })
+    const binding = client.transport.protocolName
+    const selected = card.supportedInterfaces.filter(
+      (item) => item.protocolBinding.toUpperCase() === binding.toUpperCase(),
+    )
+    return {
+      ...remote,
+      card,
+      client,
+      endpoint: (selected.find((item) => item.protocolVersion === client.protocolVersion) ?? selected[0])?.url ?? "",
+      binding,
+      version: client.protocolVersion.startsWith("0.") ? "0.3" : "1.0",
+    } satisfies Target
+  })
+}
 
 export interface SendInput {
   /** The message to send; its `messageId` and `role` are set here. */
@@ -124,7 +165,7 @@ export interface SendInput {
 
 /** Sends a message and returns the agent's answer: a reply message or the task. Blocks until it settles by default. */
 export const send = Effect.fn("A2AClient.send")(function* (target: Target, input: SendInput) {
-  const result = yield* call(target, (signal) => target.client.sendMessage(sendRequest(input), { signal }))
+  const result = yield* call(target, (signal) => target.client.sendMessage(sendRequest(input), options(target, signal)))
   const event = yield* decodeEvent(
     target,
     "messageId" in result ? { message: Message.toJSON(result) } : { task: Task.toJSON(result) },
@@ -139,26 +180,32 @@ export const send = Effect.fn("A2AClient.send")(function* (target: Target, input
  * answers with one event, from a blocking send.
  */
 export const stream = (target: Target, input: SendInput) =>
-  events(target, (signal) => target.client.sendMessageStream(sendRequest(input), { signal }))
+  events(target, (signal) => target.client.sendMessageStream(sendRequest(input), options(target, signal)))
 
 /**
  * Streams a running task's events. A 0.3 agent doesn't send the task first, so callers that need its current state
  * read it with `get`.
  */
 export const subscribe = (target: Target, id: string) =>
-  events(target, (signal) => target.client.resubscribeTask(SubscribeToTaskRequest.fromJSON({ id }), { signal }))
+  events(target, (signal) =>
+    target.client.resubscribeTask(SubscribeToTaskRequest.fromJSON({ id }), options(target, signal)),
+  )
 
 export const get = Effect.fn("A2AClient.get")(function* (
   target: Target,
   input: { readonly id: string; readonly historyLength?: number },
 ) {
-  const task = yield* call(target, (signal) => target.client.getTask(GetTaskRequest.fromJSON(input), { signal }))
+  const task = yield* call(target, (signal) =>
+    target.client.getTask(GetTaskRequest.fromJSON(input), options(target, signal)),
+  )
   return yield* decodeTask(target, Task.toJSON(task))
 })
 
 /** Asks the agent to cancel a task and returns the task as the agent left it. */
 export const cancel = Effect.fn("A2AClient.cancel")(function* (target: Target, id: string) {
-  const task = yield* call(target, (signal) => target.client.cancelTask(CancelTaskRequest.fromJSON({ id }), { signal }))
+  const task = yield* call(target, (signal) =>
+    target.client.cancelTask(CancelTaskRequest.fromJSON({ id }), options(target, signal)),
+  )
   return yield* decodeTask(target, Task.toJSON(task))
 })
 
@@ -184,7 +231,7 @@ export const list = Effect.fn("A2AClient.list")(function* (target: Target, input
     state: undefined,
     ...(input.state ? { status: A2ACodec.encodeState("1.0", input.state) } : {}),
   })
-  const response = yield* call(target, (signal) => target.client.listTasks(request, { signal }))
+  const response = yield* call(target, (signal) => target.client.listTasks(request, options(target, signal)))
   const decoded = yield* Schema.decodeUnknownEffect(ListResult)(ListTasksResponse.toJSON(response)).pipe(
     Effect.mapError(() => new RequestError({ message: `${target.card.name} sent an invalid task list` })),
   )
@@ -212,6 +259,16 @@ function sendRequest(input: SendInput) {
       returnImmediately: input.returnImmediately ?? false,
     },
   })
+}
+
+/** Per-call SDK options: the abort signal, and the extensions the agent is asked to use. */
+function options(target: Target, signal: AbortSignal): RequestOptions {
+  return {
+    signal,
+    ...(target.extensions?.length
+      ? { serviceParameters: ServiceParameters.create(withA2AExtensions(...target.extensions)) }
+      : {}),
+  }
 }
 
 function call<A>(target: Target, run: (signal: AbortSignal) => Promise<A>) {
@@ -247,19 +304,97 @@ function decodeTask(target: Target, json: unknown) {
 }
 
 /**
- * OpenCode's fetch with the agent's configured headers, which the SDK's call interceptors would not add to the card
- * request, and the response size cap. Headers the SDK sets, such as `A2A-Version`, win over configured ones.
+ * OpenCode's fetch with the agent's configured headers and credentials, which the SDK's call interceptors would not
+ * add to the card request, and the response size cap. Headers the SDK sets, such as `A2A-Version`, win over
+ * configured ones.
  */
-function wrapFetch(fetch: typeof globalThis.fetch, remote: Remote): typeof globalThis.fetch {
-  return Object.assign(
-    async (input: string | URL | Request, init?: RequestInit) => {
+function agentFetch(fetch: typeof globalThis.fetch, remote: Remote): typeof globalThis.fetch {
+  const plain = limited(fetch)
+  const configured = Object.assign(
+    (input: string | URL | Request, init?: RequestInit) => {
       const headers = new Headers(remote.headers)
       new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
-      // Bun's fetch ends a request after five quiet minutes; a blocking send or a stream may wait longer.
-      return bounded(await fetch(input, { ...init, headers, timeout: false } as BunFetchRequestInit))
+      return plain(input, { ...init, headers })
     },
     { preconnect: fetch.preconnect },
   )
+  if (!remote.auth) return configured
+  return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, plain))
+}
+
+/** OpenCode's fetch with the response size cap, and without Bun's request timeout. */
+function limited(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
+  return Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) =>
+      // Bun's fetch ends a request after five quiet minutes; a blocking send or a stream may wait longer.
+      bounded(await fetch(input, { ...init, timeout: false } as BunFetchRequestInit)),
+    { preconnect: fetch.preconnect },
+  )
+}
+
+const TokenResponse = Schema.Struct({ access_token: Schema.String, expires_in: Schema.Number.pipe(Schema.optional) })
+
+/**
+ * The credentials for each request. An OAuth2 client credentials token is fetched on first use, kept until shortly
+ * before it expires, and fetched again when the agent answers 401.
+ */
+function authentication(auth: ConfigA2A.Auth, fetch: typeof globalThis.fetch): AuthenticationHandler {
+  if (auth.type !== "oauth2") {
+    const headers: Record<string, string> =
+      auth.type === "bearer"
+        ? { Authorization: `Bearer ${auth.token}` }
+        : auth.type === "basic"
+          ? { Authorization: `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString("base64")}` }
+          : { [auth.header]: auth.key }
+    return { headers: async () => headers, shouldRetryWithHeaders: async () => undefined }
+  }
+  const cache: { token?: Promise<{ readonly value: string; readonly expires: number }> } = {}
+  const token = async (renew: boolean) => {
+    const current = renew ? undefined : await cache.token?.catch(() => undefined)
+    if (current && current.expires > Date.now()) return current.value
+    cache.token = requestToken(auth, fetch)
+    return (await cache.token).value
+  }
+  return {
+    headers: async () => ({ Authorization: `Bearer ${await token(false)}` }),
+    shouldRetryWithHeaders: async (_, response) =>
+      response.status === 401 ? { Authorization: `Bearer ${await token(true)}` } : undefined,
+  }
+}
+
+async function requestToken(auth: Extract<ConfigA2A.Auth, { type: "oauth2" }>, fetch: typeof globalThis.fetch) {
+  const response = await fetch(auth.tokenUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      accept: "application/json",
+      authorization: `Basic ${Buffer.from(`${encodeURIComponent(auth.clientId)}:${encodeURIComponent(auth.clientSecret)}`).toString("base64")}`,
+    },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      ...(auth.scopes?.length ? { scope: auth.scopes.join(" ") } : {}),
+    }),
+  })
+  if (!response.ok) throw new Error(`Could not get an OAuth2 token from ${auth.tokenUrl}: HTTP ${response.status}`)
+  const body = Schema.decodeUnknownOption(TokenResponse)(await response.json().catch(() => undefined))
+  if (body._tag === "None") throw new Error(`${auth.tokenUrl} sent no access_token`)
+  // Renew a little before the token expires, so a request doesn't start with a token about to lapse.
+  return { value: body.value.access_token, expires: Date.now() + ((body.value.expires_in ?? 3600) - 30) * 1000 }
+}
+
+const JsonWebKeySet = Schema.Struct({ keys: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)) })
+
+/**
+ * The key a card signature names, looked up only in the key set the user configured. The signature's own `jku` comes
+ * from the card's author, so it is never followed.
+ */
+async function trustedKey(fetch: typeof globalThis.fetch, jwks: string, kid: string) {
+  const response = await limited(fetch)(jwks, { headers: { accept: "application/json" } })
+  if (!response.ok) throw new Error(`Could not read ${jwks}: HTTP ${response.status}`)
+  const set = Schema.decodeUnknownOption(JsonWebKeySet)(await response.json().catch(() => undefined))
+  const key = set._tag === "Some" ? set.value.keys.find((item) => item.kid === kid) : undefined
+  if (!key) throw new Error(`${jwks} has no key ${kid}`)
+  return key
 }
 
 /**

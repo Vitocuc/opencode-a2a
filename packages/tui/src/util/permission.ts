@@ -144,7 +144,13 @@ export function permissionPresentation(
         `Card: ${text(metadata.url) || resources[0] || ""}`,
         ...(text(metadata.endpoint) ? [`Endpoint: ${text(metadata.endpoint)}`] : []),
         ...(skills.length > 0 ? [`Skills: ${skills.join(", ")}`] : []),
-        ...environment.map((variable) => `Authentication: set ${variable}`),
+        ...(text(metadata.auth) ? [`Authentication: ${text(metadata.auth)}`] : []),
+        ...environment.map((variable) => `Set ${variable}`),
+        ...(Array.isArray(metadata.unsupported) && metadata.unsupported.length > 0 && !text(metadata.auth)
+          ? [
+              `Authentication it asks for but OpenCode can't set up: ${metadata.unsupported.filter((item) => typeof item === "string").join(", ")}`,
+            ]
+          : []),
         "It will be added to your global config.",
       ],
     }

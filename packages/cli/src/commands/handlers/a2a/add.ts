@@ -25,10 +25,16 @@ export default Runtime.handler(
 
     // Check the name before asking, so a confirmed add doesn't then fail.
     yield* Effect.tryPromise({ try: () => checkName(configPath, name, input.force), catch: (error) => error as Error })
+    // Without --header, credentials for the card's first supported scheme, read from environment variables.
+    const proposal =
+      Object.keys(headers).length === 0
+        ? ConfigA2A.proposeAuth(name, card.card.securitySchemes ?? {})
+        : { auth: undefined, environment: [], unsupported: [] }
     process.stdout.write(describe(name, input.url, card) + EOL)
-    if (card.security.length > 0 && Object.keys(headers).length === 0)
+    if (proposal.auth) process.stdout.write(`Auth:     ${proposal.auth.type}${EOL}`)
+    if (!proposal.auth && proposal.unsupported.length > 0)
       process.stdout.write(
-        `Warning: the card asks for authentication (${card.security.join(", ")}). Add it with --header Authorization=<ENV_VAR>.${EOL}`,
+        `Warning: the card asks for authentication OpenCode can't set up (${proposal.unsupported.join(", ")}). Add it with --header <Header>=<ENV_VAR>.${EOL}`,
       )
     if (!input.yes) {
       if (!process.stdin.isTTY) return yield* Effect.fail(new Error("Not a terminal: pass --yes to add the agent"))
@@ -41,14 +47,19 @@ export default Runtime.handler(
         writeAgent(
           configPath,
           name,
-          { url: input.url, ...(Object.keys(headers).length > 0 ? { headers } : {}) },
+          {
+            url: input.url,
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            ...(proposal.auth ? { auth: proposal.auth } : {}),
+          },
           input.force,
         ),
       catch: (error) => error as Error,
     })
-    const variables = Object.values(headers).flatMap((value) =>
-      [...value.matchAll(/\{env:([^}]+)\}/g)].map((m) => m[1]),
-    )
+    const variables = [
+      ...Object.values(headers).flatMap((value) => [...value.matchAll(/\{env:([^}]+)\}/g)].map((m) => m[1])),
+      ...proposal.environment,
+    ]
     process.stdout.write(`A2A agent "${name}" added to ${configPath}${EOL}`)
     if (variables.length > 0) process.stdout.write(`Set ${variables.join(", ")} before OpenCode calls it.${EOL}`)
   }),
@@ -68,10 +79,13 @@ export async function readCard(url: string, fetcher: typeof fetch = fetch) {
   const json: unknown = await response.json().catch(() => undefined)
   const card = Schema.decodeUnknownOption(A2A.RemoteCard)(json)
   if (Option.isNone(card)) throw new Error(`${cardURL(url)} is not an A2A Agent Card`)
+  // The a2a tool prefers JSON-RPC and also speaks HTTP+JSON.
+  const interfaces = card.value.supportedInterfaces ?? []
   const endpoint =
-    card.value.supportedInterfaces?.find((item) => item.protocolBinding.toUpperCase() === "JSONRPC")?.url ??
+    interfaces.find((item) => item.protocolBinding.toUpperCase() === "JSONRPC")?.url ??
+    interfaces.find((item) => item.protocolBinding.toUpperCase() === "HTTP+JSON")?.url ??
     card.value.url
-  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC interface`)
+  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC or HTTP+JSON interface`)
   return { card: card.value, endpoint, security: Object.keys(card.value.securitySchemes ?? {}) }
 }
 

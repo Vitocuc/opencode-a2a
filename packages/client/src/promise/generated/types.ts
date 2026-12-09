@@ -457,6 +457,12 @@ export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: nu
 
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
 
+export type ConfigA2AAuth =
+  | { type: "bearer"; token: string }
+  | { type: "basic"; username: string; password: string }
+  | { type: "apiKey"; header: string; key: string }
+  | { type: "oauth2"; tokenUrl: string; clientId: string; clientSecret: string; scopes?: Array<string> }
+
 export type ConfigCompactionPercent = string
 
 export type ConfigWorktree = { directory: string }
@@ -2795,6 +2801,9 @@ export type ConfigEntry =
               url: string
               description?: string
               headers?: { [x: string]: string }
+              auth?: ConfigA2AAuth
+              extensions?: Array<string>
+              jwks?: string
               enabled?: boolean
               timeout?: number
             }
@@ -5433,6 +5442,19 @@ export type ExperimentalConfigUpdateInput = {
             readonly url: string
             readonly description?: string
             readonly headers?: { readonly [x: string]: string }
+            readonly auth?:
+              | { readonly type: "bearer"; readonly token: string }
+              | { readonly type: "basic"; readonly username: string; readonly password: string }
+              | { readonly type: "apiKey"; readonly header: string; readonly key: string }
+              | {
+                  readonly type: "oauth2"
+                  readonly tokenUrl: string
+                  readonly clientId: string
+                  readonly clientSecret: string
+                  readonly scopes?: ReadonlyArray<string>
+                }
+            readonly extensions?: ReadonlyArray<string>
+            readonly jwks?: string
             readonly enabled?: boolean
             readonly timeout?: number
           }
