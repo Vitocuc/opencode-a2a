@@ -255,7 +255,7 @@ function normalizeArtifact(artifact: typeof A2A.WireArtifact.Type): Artifact {
   return { artifactId: artifact.artifactId, name: artifact.name, parts: artifact.parts.map(normalizePart) }
 }
 
-function normalizeTask(task: typeof A2A.WireTask.Type): Task {
+export function normalizeTask(task: typeof A2A.WireTask.Type): Task {
   return {
     id: task.id,
     contextId: task.contextId ?? "",
@@ -331,7 +331,7 @@ export function encodeMessage(version: Version, message: Message) {
   })
 }
 
-function encodeState(version: Version, state: State) {
+export function encodeState(version: Version, state: State) {
   if (version === "0.3") return state
   if (state === "unknown") return "TASK_STATE_UNSPECIFIED"
   return `TASK_STATE_${state.toUpperCase().replaceAll("-", "_")}`

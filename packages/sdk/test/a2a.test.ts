@@ -7,8 +7,8 @@ import { OpenCode } from "@opencode/client"
 import { A2AClient } from "@opencode/core/a2a/client"
 import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { A2ACodec } from "@opencode/core/a2a/codec"
-import { Effect, Schedule } from "effect"
-import { FetchHttpClient, HttpClient } from "effect/http"
+import { Effect, Schedule, Stream } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "@opencode/server/fetch"
@@ -120,29 +120,78 @@ it.live(
       )
       expect(revalidated.status).toBe(304)
 
-      // OpenCode's own A2A client against the server, in each dialect, continuing the context it was given.
-      const http = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer))
+      // OpenCode's own A2A client against the server, in each dialect, continuing the context it was given. The
+      // client keeps the fetch it was created with, so only discovery needs the server's handler provided.
+      const calls: string[] = []
       const viaServer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(
             FetchHttpClient.Fetch,
-            Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
-              preconnect: fetch.preconnect,
-            }),
+            Object.assign(
+              async (input: string | URL | Request, init?: RequestInit) => {
+                const request = new Request(input, init)
+                if (request.method === "POST")
+                  calls.push(`${(await request.clone().json()).method} ${request.headers.get("a2a-version")}`)
+                return handler(request)
+              },
+              { preconnect: fetch.preconnect },
+            ),
           ),
         )
-      // Discovery picks 1.0 on its own; pinning the target's dialect still exercises the 0.3 client.
-      const discovered = yield* viaServer(A2AClient.discover(http, { url: cardURL }))
-      expect(discovered.version).toBe("1.0")
-      for (const version of ["0.3", "1.0"] as const) {
-        const target = { ...discovered, version }
-        const first = yield* viaServer(A2AClient.send(http, target, { text: "Say hello", timeout: "20 seconds" }))
+      const discovered = yield* viaServer(A2AClient.discover({ url: cardURL }))
+      expect(discovered).toMatchObject({
+        version: "1.0",
+        binding: "JSONRPC",
+        endpoint: expect.stringContaining("/a2a?"),
+      })
+      // The same card with its interface marked 0.3 makes the SDK use its 0.3 transport.
+      const legacy = yield* viaServer(
+        A2AClient.connect(
+          { url: cardURL },
+          {
+            ...discovered.card,
+            supportedInterfaces: discovered.card.supportedInterfaces.map((item) => ({
+              ...item,
+              protocolVersion: "0.3",
+            })),
+          },
+        ),
+      )
+      expect(legacy.version).toBe("0.3")
+      const say = (text: string, contextId?: string) => ({ parts: [{ type: "text" as const, text }], contextId })
+      for (const target of [legacy, discovered]) {
+        const first = yield* A2AClient.send(target, say("Say hello"))
         expect(first).toMatchObject({ status: { state: "completed" } })
         expect(A2ACodec.text(first)).toBe("Hello from OpenCode")
         const contextId = "contextId" in first ? first.contextId : undefined
-        const next = yield* viaServer(A2AClient.send(http, target, { text: "Again", contextId, timeout: "20 seconds" }))
+        const next = yield* A2AClient.send(target, say("Again", contextId))
         expect(next).toMatchObject({ contextId, status: { state: "completed" } })
+        // Streaming starts with the task and ends with its final status; the answer arrives as an artifact.
+        const events = Array.from(yield* A2AClient.stream(target, say("Stream it")).pipe(Stream.runCollect))
+        expect(events[0]).toMatchObject({ type: "task" })
+        expect(events.at(-1)).toMatchObject({ type: "status", status: { state: "completed" } })
+        const streamed = events.flatMap((event) => (event.type === "artifact" ? [event] : []))
+        expect(A2ACodec.text({ ...first, artifacts: [streamed.at(-1)!.artifact] } as A2ACodec.Task)).toBe(
+          "Hello from OpenCode",
+        )
+        const id = "id" in first ? first.id : ""
+        expect(yield* A2AClient.get(target, { id })).toMatchObject({ id, status: { state: "completed" } })
+        // Typed errors keep their A2A reason in both dialects.
+        expect(yield* A2AClient.cancel(target, id).pipe(Effect.flip)).toMatchObject({ reason: "TASK_NOT_CANCELABLE" })
+        expect(yield* A2AClient.get(target, { id: "ses_missing:msg_missing" }).pipe(Effect.flip)).toMatchObject({
+          reason: "TASK_NOT_FOUND",
+        })
       }
+      // Each target spoke its own dialect.
+      expect(calls).toContain("message/send 0.3")
+      expect(calls).toContain("message/stream 0.3")
+      expect(calls).toContain("SendMessage 1.0")
+      expect(calls).toContain("SendStreamingMessage 1.0")
+      // ListTasks exists only in 1.0.
+      const listed = yield* A2AClient.list(discovered, { pageSize: 2 })
+      expect(listed.tasks).toHaveLength(2)
+      expect(listed.nextPageToken).toBeString()
+      expect(yield* A2AClient.list(legacy, {}).pipe(Effect.flip)).toBeInstanceOf(A2AClient.RequestError)
 
       // Raw JSON-RPC: the answer is readable by task ID, a finished task cannot be cancelled, and errors are JSON-RPC.
       const sent = (yield* rpc("message/send", {
@@ -193,7 +242,7 @@ it.live(
         }
       }
       const first = (yield* rpc("ListTasks", { pageSize: 2 })) as ListResult
-      expect(first.result).toMatchObject({ pageSize: 2, totalSize: 5 })
+      expect(first.result).toMatchObject({ pageSize: 2, totalSize: 7 })
       expect(first.result.tasks).toHaveLength(2)
       expect(first.result.tasks[0]).not.toHaveProperty("artifacts")
       expect(first.result.tasks[0].id).toBe(sent.result.id)
@@ -202,7 +251,7 @@ it.live(
         pages.push(
           (yield* rpc("ListTasks", { pageSize: 2, pageToken: pages.at(-1)!.result.nextPageToken })) as ListResult,
         )
-      expect(new Set(pages.flatMap((page) => page.result.tasks.map((task) => task.id))).size).toBe(5)
+      expect(new Set(pages.flatMap((page) => page.result.tasks.map((task) => task.id))).size).toBe(7)
       expect(
         yield* rpc("ListTasks", { contextId: sent.result.id.split(":")[0], includeArtifacts: true }),
       ).toMatchObject({ result: { totalSize: 1, tasks: [{ artifacts: [{ name: "response" }] }] } })

@@ -6,8 +6,8 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import { A2A } from "@opencode/schema/a2a"
 import { ConfigA2A } from "@opencode/schema/config/a2a"
 import type { Document, Entry } from "@opencode/schema/config"
-import { Duration, Effect, Fiber, Schema, Stream } from "effect"
-import { HttpClient } from "effect/http"
+import { Duration, Effect, Fiber, Schedule, Schema, Stream } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { FSUtil } from "@opencode/util/fs-util"
 import { A2AClient } from "../../a2a/client.js"
 import { A2ACodec } from "../../a2a/codec.js"
@@ -74,13 +74,16 @@ export const Plugin = {
   id: "opencode.tool.a2a",
   effect: Effect.fn("A2ATool.Plugin")(function* (ctx: Context) {
     const config = yield* Config.Service
-    const http = yield* HttpClient.HttpClient
     const permission = yield* Permission.Service
     const flags = yield* Flag.Service
     const access = yield* FileAccess.Service
     const fs = yield* FSUtil.Service
     const location = yield* Location.Service
     const scope = yield* Effect.scope
+    // Tool calls run outside the plugin's context, so they reach agents through the fetch the plugin was built with.
+    const fetch = yield* FetchHttpClient.Fetch
+    const discover = (remote: A2AClient.Remote) =>
+      A2AClient.discover(remote).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
     // Cards are read in the background and kept per URL, so the tool can list each agent's skill names; a config
     // change that moves an agent reads its new card. An agent whose card can't be read is listed as unreachable
     // until a call reads it.
@@ -96,7 +99,7 @@ export const Plugin = {
       yield* Effect.forEach(
         missing,
         (agent) =>
-          A2AClient.discover(http, { url: agent.url, headers: agent.headers }).pipe(
+          discover({ url: agent.url, headers: agent.headers }).pipe(
             Effect.timeoutOrElse({
               duration: "15 seconds",
               orElse: () => Effect.fail(new A2AClient.RequestError({ message: `${agent.url} did not answer` })),
@@ -159,7 +162,7 @@ export const Plugin = {
             Effect.gen(function* () {
               if (!config.update)
                 return yield* new A2AClient.RequestError({ message: "This OpenCode can't change its configuration" })
-              const target = yield* A2AClient.discover(http, { url: input.url })
+              const target = yield* discover({ url: input.url })
               const added = input.name ?? ConfigA2A.agentName(target.card.name)
               if (agents.has(added))
                 return yield* new A2AClient.RequestError({
@@ -248,7 +251,7 @@ export const Plugin = {
                 ...Permission.invocation(context),
               })
               const cached = targets.get(agent.url)
-              const target = cached ?? (yield* A2AClient.discover(http, { url: agent.url, headers: agent.headers }))
+              const target = cached ?? (yield* discover({ url: agent.url, headers: agent.headers }))
               // A card read here for the first time adds the agent's skill names to the description from now on.
               if (!cached) {
                 targets.set(agent.url, target)
@@ -277,13 +280,25 @@ export const Plugin = {
                   ),
                 ),
               )
-              const result = yield* A2AClient.send(http, target, {
-                text: input.message,
-                files: attachments,
+              const result = yield* A2AClient.send(target, {
+                parts: [{ type: "text", text: input.message }, ...attachments],
                 contextId: input.contextId,
                 taskId: input.taskId,
-                timeout: Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS),
-              })
+              }).pipe(
+                // Some agents answer before the task settles despite the blocking send, so poll until it does.
+                Effect.flatMap((answer) =>
+                  "parts" in answer || settled(answer)
+                    ? Effect.succeed<A2ACodec.Task | A2ACodec.Message>(answer)
+                    : A2AClient.get(target, { id: answer.id }).pipe(
+                        Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: settled }),
+                      ),
+                ),
+                Effect.timeoutOrElse({
+                  duration: Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS),
+                  orElse: () =>
+                    Effect.fail(new A2AClient.RequestError({ message: `${target.card.name} did not finish in time` })),
+                }),
+              )
               const viewed = view(input.agent, result)
               const saved = yield* save(result)
               const output = saved.length > 0 ? { ...viewed, files: saved } : viewed
@@ -340,6 +355,9 @@ function describe(
     ...list,
   ].join("\n")
 }
+
+const settled = (task: A2ACodec.Task) =>
+  A2ACodec.isTerminal(task.status.state) || A2ACodec.isInterrupted(task.status.state)
 
 /** A direct reply message counts as a completed task. */
 function view(agent: string, result: A2ACodec.Task | A2ACodec.Message): typeof Output.Type {
