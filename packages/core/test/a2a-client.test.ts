@@ -5,13 +5,24 @@ import { A2AClient } from "../src/a2a/client"
 import { it } from "./lib/effect"
 
 // A fake remote agent: each test answers requests with its own function and sees every request it got.
-const remote = (answer: (request: Request, body: { method?: string; id?: unknown }) => Response) => {
-  const requests: Request[] = []
+type Sent = {
+  readonly url: string
+  readonly method: string
+  readonly headers: Headers
+  readonly body: { method?: string; id?: unknown }
+}
+const remote = (answer: (request: Sent) => Response) => {
+  const requests: Sent[] = []
   const fetch = Object.assign(
     async (input: string | URL | Request, init?: RequestInit) => {
-      const request = new Request(input, init)
-      requests.push(request.clone())
-      return answer(request, request.method === "POST" ? await request.json() : {})
+      const request = {
+        url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        method: init?.method ?? "GET",
+        headers: new Headers(init?.headers),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : {},
+      }
+      requests.push(request)
+      return answer(request)
     },
     { preconnect: globalThis.fetch.preconnect },
   )
@@ -40,10 +51,10 @@ const say = { parts: [{ type: "text" as const, text: "hi" }] }
 describe("A2AClient", () => {
   it.live("reads the card at the well-known path and sends the configured headers with every request", () =>
     Effect.gen(function* () {
-      const agent = remote((request, body) =>
+      const agent = remote((request) =>
         request.method === "GET"
           ? Response.json(card10)
-          : Response.json({ jsonrpc: "2.0", id: body.id, result: { task: task("TASK_STATE_COMPLETED") } }),
+          : Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } }),
       )
       const target = yield* agent.provide(
         A2AClient.discover({
@@ -67,7 +78,7 @@ describe("A2AClient", () => {
 
   it.live("speaks 0.3 to an agent whose card is 0.3 only", () =>
     Effect.gen(function* () {
-      const agent = remote((request, body) =>
+      const agent = remote((request) =>
         request.method === "GET"
           ? Response.json({
               name: "Legacy",
@@ -83,7 +94,7 @@ describe("A2AClient", () => {
             })
           : Response.json({
               jsonrpc: "2.0",
-              id: body.id,
+              id: request.body.id,
               result: { kind: "message", messageId: "m1", role: "agent", parts: [{ kind: "text", text: "hello" }] },
             }),
       )
@@ -91,8 +102,10 @@ describe("A2AClient", () => {
       expect(target).toMatchObject({ version: "0.3", endpoint: "http://legacy.test/" })
       expect(yield* A2AClient.send(target, say)).toMatchObject({ role: "agent", parts: [{ text: "hello" }] })
       expect(agent.requests[0]?.url).toBe("http://legacy.test/card.json")
-      const sent = yield* Effect.promise(() => agent.requests[1]!.json())
-      expect(sent).toMatchObject({ method: "message/send", params: { configuration: { blocking: true } } })
+      expect(agent.requests[1]?.body).toMatchObject({
+        method: "message/send",
+        params: { configuration: { blocking: true } },
+      })
     }),
   )
 
@@ -100,19 +113,23 @@ describe("A2AClient", () => {
   it.live("cuts off an answer over 5 MB, and a stream event over 4 MB, but not a long stream", () =>
     Effect.gen(function* () {
       const big = "x".repeat(A2AClient.MAX_RESPONSE_BYTES)
-      const agent = remote((request, body) => {
+      const agent = remote((request) => {
         if (request.method === "GET") return Response.json(card10)
-        if (body.method === "SendMessage")
-          return Response.json({ jsonrpc: "2.0", id: body.id, result: { task: task("TASK_STATE_COMPLETED", big) } })
+        if (request.body.method === "SendMessage")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: request.body.id,
+            result: { task: task("TASK_STATE_COMPLETED", big) },
+          })
         // Seven events of 1 MB each, then the final status, or one event over the cap.
         const chunk = "y".repeat(1024 * 1024)
-        const long = JSON.stringify(body).includes("long")
+        const long = JSON.stringify(request.body).includes("long")
         return sse(
           long
             ? [
                 ...Array.from({ length: 7 }, (_, index) => ({
                   jsonrpc: "2.0",
-                  id: body.id,
+                  id: request.body.id,
                   result: {
                     artifactUpdate: {
                       taskId: "t1",
@@ -124,13 +141,13 @@ describe("A2AClient", () => {
                 })),
                 {
                   jsonrpc: "2.0",
-                  id: body.id,
+                  id: request.body.id,
                   result: {
                     statusUpdate: { taskId: "t1", contextId: "c1", status: { state: "TASK_STATE_COMPLETED" } },
                   },
                 },
               ]
-            : [{ jsonrpc: "2.0", id: body.id, result: { task: task("TASK_STATE_COMPLETED", big) } }],
+            : [{ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED", big) } }],
         )
       })
       const target = yield* agent.provide(A2AClient.discover({ url: "http://echo.test" }))
