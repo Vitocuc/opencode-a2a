@@ -674,6 +674,145 @@ it.live(
   20_000,
 )
 
+// A fake streaming agent: one stream drops before its task settles, another hangs past the agent's timeout.
+it.live(
+  "follows a dropped stream to the end, and cancels a task that runs past the timeout",
+  () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-a2a-stream-")).path
+      const project = path.join(dir, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project, { recursive: true })
+        await fs.writeFile(
+          path.join(project, "opencode.json"),
+          JSON.stringify({
+            experimental: { a2a: true },
+            a2a: { agents: { fake: { url: "http://fake.example/", timeout: 1 } } },
+          }),
+        )
+      })
+      const seen: { method: string; params: { id?: string; configuration?: unknown } }[] = []
+      const remote = async (request: Request) => {
+        if (request.method === "GET")
+          return Response.json({
+            name: "Fake",
+            supportedInterfaces: [
+              { url: "http://fake.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+            ],
+            capabilities: { streaming: true },
+            defaultOutputModes: ["text/plain", "image/png"],
+          })
+        const body = await request.json()
+        seen.push(body)
+        const frame = (result: unknown) => `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`
+        const task = (id: string, state: string, text?: string) => ({
+          id,
+          contextId: "c-1",
+          status: { state },
+          ...(text ? { artifacts: [{ artifactId: "answer", parts: [{ text }] }] } : {}),
+        })
+        const events = { headers: { "content-type": "text/event-stream" } }
+        if (body.method === "SendStreamingMessage") {
+          const hang = JSON.stringify(body).includes("Hang")
+          const id = hang ? "t-hang" : "t-drop"
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(frame({ task: task(id, "TASK_STATE_WORKING") })))
+                // The dropped stream closes before the task settles; the hanging one never sends another event.
+                if (!hang) controller.close()
+              },
+            }),
+            events,
+          )
+        }
+        // Like a 0.3 agent, the resubscription doesn't start with the task.
+        if (body.method === "SubscribeToTask")
+          return new Response(
+            frame({
+              statusUpdate: { taskId: body.params.id, contextId: "c-1", status: { state: "TASK_STATE_COMPLETED" } },
+            }),
+            events,
+          )
+        const result =
+          body.method === "CancelTask"
+            ? task(body.params.id, "TASK_STATE_CANCELED")
+            : task(body.params.id, "TASK_STATE_COMPLETED", "Recovered answer")
+        return Response.json({ jsonrpc: "2.0", id: body.id, result })
+      }
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      yield* llm.serve((request) => {
+        if (request.tools.length === 0) return TestLLM.text("Title", "title")
+        const body = JSON.stringify(request.messages)
+        if (body.split("call-fake").length - 1 >= 2) return TestLLM.text("Done", "done")
+        return TestLLM.toolCall("call-fake", "a2a", {
+          agent: "fake",
+          message: body.includes("Hang") ? "Hang forever" : "Answer after a drop",
+        })
+      })
+      const handler = yield* ServerFetch.make(
+        {
+          app: { version: "test" },
+          database: { path: path.join(dir, "opencode.db") },
+          config: {
+            directory: path.join(dir, "global"),
+            project: true,
+            claude: false,
+            content: JSON.stringify({ ...provider, permissions: [{ action: "a2a", resource: "*", effect: "allow" }] }),
+          },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+          fetch: Object.assign(
+            (input: string | URL | Request, init?: RequestInit) => remote(new Request(input, init)),
+            { preconnect: fetch.preconnect },
+          ),
+        },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
+      )
+      const api = OpenCode.make({
+        baseUrl: base,
+        fetch: Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
+          preconnect: fetch.preconnect,
+        }),
+      })
+      const run = async (text: string) => {
+        const session = await api.session.create({ location: { directory: project } })
+        await api.session.prompt({ sessionID: session.id, text })
+        await api.experimental.session.wait({ sessionID: session.id })
+      }
+      const answered = llm.requests().pipe(Effect.map((requests) => JSON.stringify(requests.at(-1)?.messages)))
+      yield* Effect.promise(async () => {
+        const deadline = Date.now() + 5_000
+        while (
+          !(await api.model.list({ location: { directory: project } })).data.some((m) => m.id === "fictional-chat")
+        ) {
+          if (Date.now() > deadline) throw new Error("model never loaded")
+          await Bun.sleep(20)
+        }
+      })
+
+      yield* Effect.promise(() => run("Ask after a drop"))
+      const dropped = yield* answered
+      expect(dropped).toContain("Recovered answer")
+      expect(dropped).toMatch(/fake \(completed; contextId: c-1, taskId: t-drop\)/)
+      expect(seen.map((item) => item.method)).toEqual(["SendStreamingMessage", "SubscribeToTask", "GetTask"])
+      // Text first, then whatever else the card produces, since files are saved.
+      expect(seen[0]?.params.configuration).toMatchObject({
+        acceptedOutputModes: ["text/plain", "text/markdown", "application/json", "image/png"],
+      })
+
+      seen.length = 0
+      yield* Effect.promise(() => run("Hang"))
+      const hung = yield* answered
+      expect(hung).toContain("did not finish in time; its task t-hang was cancelled")
+      expect(seen.map((item) => [item.method, item.params.id])).toEqual([
+        ["SendStreamingMessage", undefined],
+        ["CancelTask", "t-hang"],
+      ])
+    }),
+  20_000,
+)
+
 // One A2A-enabled project on a fresh server, returned once the scripted model has loaded.
 const serveProject = (prefix: string, llm: TestLLM.TestInterface, config: Record<string, unknown> = {}) =>
   Effect.gen(function* () {

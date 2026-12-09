@@ -280,24 +280,15 @@ export const Plugin = {
                   ),
                 ),
               )
-              const result = yield* A2AClient.send(target, {
-                parts: [{ type: "text", text: input.message }, ...attachments],
-                contextId: input.contextId,
-                taskId: input.taskId,
-              }).pipe(
-                // Some agents answer before the task settles despite the blocking send, so poll until it does.
-                Effect.flatMap((answer) =>
-                  "parts" in answer || settled(answer)
-                    ? Effect.succeed<A2ACodec.Task | A2ACodec.Message>(answer)
-                    : A2AClient.get(target, { id: answer.id }).pipe(
-                        Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: settled }),
-                      ),
-                ),
-                Effect.timeoutOrElse({
-                  duration: Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS),
-                  orElse: () =>
-                    Effect.fail(new A2AClient.RequestError({ message: `${target.card.name} did not finish in time` })),
-                }),
+              const result = yield* deliver(
+                target,
+                {
+                  parts: [{ type: "text", text: input.message }, ...attachments],
+                  contextId: input.contextId,
+                  taskId: input.taskId,
+                  acceptedOutputModes: [...new Set([...OUTPUT_MODES, ...target.card.defaultOutputModes])],
+                },
+                Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS),
               )
               const viewed = view(input.agent, result)
               const saved = yield* save(result)
@@ -356,8 +347,83 @@ function describe(
   ].join("\n")
 }
 
+/**
+ * Media types the tool shows the model, most preferred first. Files of any other type are saved, so the card's own
+ * output modes follow them.
+ */
+const OUTPUT_MODES = ["text/plain", "text/markdown", "application/json"]
+
+type Answer = A2ACodec.Task | A2ACodec.Message
+
+/**
+ * Sends the message and waits for the agent's answer: a reply message, or the task once it is terminal or waiting on
+ * input. A card that offers streaming gets a stream, followed again if it drops before the task settles; others get
+ * a blocking send. A task still running when the call times out or is interrupted is cancelled on the remote.
+ */
+function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: Duration.Input) {
+  const known: { id?: string } = {}
+  const wait = Effect.gen(function* () {
+    if (!target.card.capabilities?.streaming) {
+      const answer = yield* A2AClient.send(target, input)
+      if ("parts" in answer || settled(answer)) return answer
+      known.id = answer.id
+      return yield* poll(target, answer.id)
+    }
+    const streamed = yield* A2AClient.stream(target, input).pipe(
+      Stream.tap((event) =>
+        Effect.sync(() => {
+          known.id ??= event.type === "task" ? event.task.id : event.type === "message" ? undefined : event.taskId
+        }),
+      ),
+      Stream.runFold((): Answer | undefined => undefined, apply),
+      // Once the task exists, a stream that breaks is followed again below.
+      Effect.catch((error) => (known.id ? Effect.succeed(undefined) : Effect.fail(error))),
+    )
+    if (streamed && ("parts" in streamed || settled(streamed))) return streamed
+    if (!known.id)
+      return yield* new A2AClient.RequestError({ message: `${target.card.name} ended its stream without a task` })
+    // A 0.3 resubscription doesn't start with the task, so its events aren't folded: once it ends, or if the agent
+    // refuses it, the task is read, and polled until it settles.
+    yield* A2AClient.subscribe(target, known.id).pipe(Stream.runDrain, Effect.ignore)
+    return yield* poll(target, known.id)
+  })
+  return wait.pipe(
+    Effect.onInterrupt(() =>
+      known.id ? A2AClient.cancel(target, known.id).pipe(Effect.timeout("5 seconds"), Effect.ignore) : Effect.void,
+    ),
+    Effect.timeoutOrElse({
+      duration: timeout,
+      orElse: () =>
+        Effect.fail(
+          new A2AClient.RequestError({
+            message: `${target.card.name} did not finish in time${known.id ? `; its task ${known.id} was cancelled` : ""}`,
+          }),
+        ),
+    }),
+  )
+}
+
+const poll = (target: A2AClient.Target, id: string) =>
+  A2AClient.get(target, { id }).pipe(Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: settled }))
+
 const settled = (task: A2ACodec.Task) =>
   A2ACodec.isTerminal(task.status.state) || A2ACodec.isInterrupted(task.status.state)
+
+/** The answer so far, with one more stream event applied. Artifact chunks marked `append` extend their artifact. */
+function apply(answer: Answer | undefined, event: A2ACodec.Event): Answer | undefined {
+  if (event.type === "message") return event.message
+  if (event.type === "task") return event.task
+  const task: A2ACodec.Task =
+    answer && !("parts" in answer)
+      ? answer
+      : { id: event.taskId, contextId: event.contextId, status: { state: "working" } }
+  if (event.type === "status") return { ...task, status: event.status }
+  const artifacts = task.artifacts ?? []
+  const existing = artifacts.find((artifact) => artifact.artifactId === event.artifact.artifactId)
+  if (!existing) return { ...task, artifacts: [...artifacts, event.artifact] }
+  const merged = event.append ? { ...existing, parts: [...existing.parts, ...event.artifact.parts] } : event.artifact
+  return { ...task, artifacts: artifacts.map((artifact) => (artifact === existing ? merged : artifact)) }
+}
 
 /** A direct reply message counts as a completed task. */
 function view(agent: string, result: A2ACodec.Task | A2ACodec.Message): typeof Output.Type {
