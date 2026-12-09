@@ -31,7 +31,7 @@ Endpoint: https://agents.example.com/rpc
 Skills:   Translate
 ```
 
-A base URL reads the card from `/.well-known/agent-card.json`. A URL with a path is used as it is.
+A base URL reads the card from `/.well-known/agent-card.json`. A URL with a path is used as it is. The agent needs a JSON-RPC or HTTP+JSON interface.
 
 | Option                  | What it does                                                 |
 | ----------------------- | ------------------------------------------------------------ |
@@ -40,15 +40,50 @@ A base URL reads the card from `/.well-known/agent-card.json`. A URL with a path
 | `--force`               | Replace an agent with the same name                          |
 | `--yes`                 | Add without asking                                           |
 
-### Agents that need a token
+### Agents that need credentials
 
-Pass the name of an environment variable, never the token. `Authorization` becomes a bearer token:
+When the card declares how to sign in, the command writes an `auth` entry for it. Secrets are never written, only the names of the environment variables that hold them.
+
+```text
+Agent:    Translator Bot (as "translator-bot")
+Endpoint: https://agents.example.com/rpc
+Auth:     apiKey
+Set A2A_TRANSLATOR_BOT_API_KEY before OpenCode calls it.
+```
+
+```json
+{
+  "a2a": {
+    "agents": {
+      "translator-bot": {
+        "url": "https://agents.example.com",
+        "auth": { "type": "apiKey", "header": "X-API-Key", "key": "{env:A2A_TRANSLATOR_BOT_API_KEY}" }
+      }
+    }
+  }
+}
+```
+
+| Card scheme               | `auth` written                                                           | Variables to set                                   |
+| ------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------- |
+| HTTP bearer               | `{ "type": "bearer", "token" }`                                          | `A2A_<NAME>_TOKEN`                                 |
+| HTTP basic                | `{ "type": "basic", "username", "password" }`                            | `A2A_<NAME>_USERNAME`, `A2A_<NAME>_PASSWORD`       |
+| API key in a header       | `{ "type": "apiKey", "header", "key" }`                                  | `A2A_<NAME>_API_KEY`                               |
+| OAuth2 client credentials | `{ "type": "oauth2", "tokenUrl", "clientId", "clientSecret", "scopes" }` | `A2A_<NAME>_CLIENT_ID`, `A2A_<NAME>_CLIENT_SECRET` |
+
+- With OAuth2, OpenCode asks the token URL for a token, keeps it until it expires, and asks for a new one when the agent answers 401.
+- An agent can show signed-in callers a fuller card, with more skills. OpenCode reads it with your credentials, and keeps the public card when that fails.
+- OpenID Connect, mutual TLS, an API key in the query and other OAuth2 flows can't be set up for you. The command warns, and you add a header yourself.
+
+### Headers of your own
+
+Pass the name of an environment variable, never the token. `Authorization` becomes a bearer token.
 
 ```sh
 opencode a2a add https://agents.example.com --header Authorization=TRANSLATOR_TOKEN
 ```
 
-The config then holds a reference, and the secret stays in your environment:
+The config then holds a reference, and the secret stays in your environment.
 
 ```json
 {
@@ -62,6 +97,8 @@ The config then holds a reference, and the secret stays in your environment:
   }
 }
 ```
+
+With `--header`, no `auth` entry is written.
 
 ### Edit the config by hand
 
@@ -85,11 +122,33 @@ You can also write the entry yourself:
 | ------------- | --------------------------------------------------------------------------------- |
 | `url`         | The Agent Card URL, or a base URL whose card is at `/.well-known/agent-card.json` |
 | `headers`     | Sent with every request to the agent; use `{env:VAR}` for secrets                 |
+| `auth`        | Credentials for a scheme the card declares, as written by `opencode a2a add`      |
 | `description` | What the agent is for, shown to the model                                         |
 | `timeout`     | Seconds to wait for the agent to finish a task, default 600                       |
+| `extensions`  | URIs of A2A extensions to ask the agent to use                                    |
+| `jwks`        | A JSON Web Key Set URL; the agent's card must then be signed with one of its keys |
 | `enabled`     | `false` hides the agent without removing it                                       |
 
 A config change reloads the tool, so a new agent is usable without a restart.
+
+### Signed cards
+
+Set `jwks` when you know where the agent publishes its signing keys. OpenCode then refuses a card that isn't signed with one of them, so nobody between you and the agent can swap it.
+
+```json
+{
+  "a2a": {
+    "agents": {
+      "fpga": {
+        "url": "https://fpga-box.internal/",
+        "jwks": "https://fpga-box.internal/.well-known/jwks.json"
+      }
+    }
+  }
+}
+```
+
+OpenCode reads the keys from the URL you set, never from a URL the card names.
 
 ## Find agents
 
@@ -141,7 +200,7 @@ Find an agent that can translate documents and add it.
 The model searches the registry, then calls the `a2a_add` tool with the agent's card URL. You see the agent's name, card, endpoint and skills, and allow it once or reject it. On approval the agent is written to your global config and is usable in the model's next step.
 
 - `a2a_add` always asks, even where everything else is allowed, and offers no "always": each agent is approved on its own.
-- When the card declares authentication, the agent is written with `Authorization: Bearer {env:A2A_<NAME>_TOKEN}`, and the model asks you to set that variable.
+- When the card declares authentication, the agent is written with an `auth` entry as `opencode a2a add` writes it. The prompt names the variables to set, and the model asks you to set them.
 
 ## Use an agent
 
@@ -192,6 +251,33 @@ fpga (input-required; contextId: 9d2c…, taskId: 77ab…)
 The board is in use. Queue the job, or cancel? Reply "queue" or "cancel".
 ```
 
+### Waiting for an answer
+
+When the card says the agent streams, OpenCode follows the task as it runs. If the stream drops, it subscribes to the task again, and reads it until it settles.
+
+- A task that runs past the agent's `timeout` is cancelled on the agent, and the model is told so.
+- Stopping the session cancels the remote task too.
+
+### Long tasks
+
+For a job that takes longer than a tool call should wait, the model passes `wait: false`. The agent answers as soon as it has taken the task, and the model gets its `taskId`.
+
+```text
+Start a full regression on the fpga agent and don't wait for it.
+```
+
+The model then follows the task with the `a2a_task` tool.
+
+| Action   | What it does                                                              |
+| -------- | ------------------------------------------------------------------------- |
+| `get`    | The task's state and its answer so far                                    |
+| `wait`   | Waits until the task finishes or needs input, up to the agent's `timeout` |
+| `cancel` | Asks the agent to stop the task                                           |
+| `list`   | The agent's recent tasks, newest first, 20 per page                       |
+
+- Running out of time in `wait` leaves the task running, so the model can wait again.
+- Agents on A2A 0.3 can't list tasks.
+
 ## Files
 
 The `a2a` tool can send project files with a message:
@@ -210,7 +296,7 @@ Files an agent returns inline are saved in the project, one folder per task:
 .opencode/a2a/77ab…/timing-report.txt
 ```
 
-The model sees their paths. File names are cleaned so they stay inside the task's folder. A file an agent sends only as a link is listed by its link and not downloaded. An agent's answer is read up to 5 MB, which bounds the files it can return inline.
+The model sees their paths. File names are cleaned so they stay inside the task's folder. A file an agent sends only as a link is listed by its link and not downloaded. An agent's answer is read up to 5 MB, and each streamed event up to 4 MB, which bounds the files it can return inline.
 
 ## OpenCode as an A2A agent
 
@@ -256,12 +342,13 @@ Either way, `a2a --help` lists the `add` command when the build has A2A.
 
 Run each from its package folder. None of them needs the network or a real model. Remote agents are fakes or OpenCode's own A2A server, and the model is a scripted test model.
 
-| Package           | Command                           | What it covers                                                                                                            |
-| ----------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `packages/sdk`    | `bun test test/a2a.test.ts`       | The `a2a` tool against a running server, in both protocol versions, with streams, questions, `a2a_add` approval and files |
-| `packages/core`   | `bun test test/a2a-codec.test.ts` | Reading and writing A2A messages in either protocol version                                                               |
-| `packages/cli`    | `bun test test/a2a-add.test.ts`   | Reading cards, naming, headers and writing the config for `opencode a2a add`                                              |
-| `packages/server` | `bun test test/config.test.ts`    | Adding agents through the config update                                                                                   |
+| Package           | Command                            | What it covers                                                                                                                                                      |
+| ----------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/sdk`    | `bun test test/a2a.test.ts`        | The `a2a` and `a2a_task` tools against a running server, in both protocol versions, with streams, dropped streams, cancels, questions, `a2a_add` approval and files |
+| `packages/core`   | `bun test test/a2a-client.test.ts` | The client's card reading, size limits, credentials, extensions, extended cards and card signatures                                                                 |
+| `packages/core`   | `bun test test/a2a-codec.test.ts`  | Reading and writing A2A messages in either protocol version                                                                                                         |
+| `packages/cli`    | `bun test test/a2a-add.test.ts`    | Reading cards, naming, headers and writing the config for `opencode a2a add`                                                                                        |
+| `packages/server` | `bun test test/config.test.ts`     | Adding agents through the config update                                                                                                                             |
 
 Unset provider keys that make OpenCode look up models over the network, which the tests forbid. `GEPETO_API_KEY` is one of them:
 
@@ -328,10 +415,12 @@ The answer comes back as `hca (completed; contextId: …, taskId: …)` with the
 
 ## Troubleshooting
 
-| Symptom                                  | Check                                                                                         |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------- |
-| No `a2a` tool                            | The `a2a` flag is on, and at least one agent in `a2a.agents` is enabled                       |
-| An agent is listed as unreachable        | Its card URL answers from this machine; internal hosts may need the VPN                       |
-| `Unknown A2A agent`                      | The name the model used matches a key under `a2a.agents`                                      |
-| The call fails with an HTTP error        | The agent's `headers`, and that their `{env:VAR}` variables are set in OpenCode's environment |
-| Registry results but no `a2a_add` prompt | The `a2a` flag is on; `a2a_add` exists only with it                                           |
+| Symptom                                  | Check                                                                                                    |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| No `a2a` tool                            | The `a2a` flag is on, and at least one agent in `a2a.agents` is enabled                                  |
+| An agent is listed as unreachable        | Its card URL answers from this machine; internal hosts may need the VPN                                  |
+| `Unknown A2A agent`                      | The name the model used matches a key under `a2a.agents`                                                 |
+| The call fails with an HTTP error        | The agent's `headers` and `auth`, and that their `{env:VAR}` variables are set in OpenCode's environment |
+| `the card isn't signed with a key from`  | The `jwks` URL is the agent's, and the agent signs its card                                              |
+| `did not finish in time`                 | Raise the agent's `timeout`, or ask the model to start the task with `wait: false`                       |
+| Registry results but no `a2a_add` prompt | The `a2a` flag is on; `a2a_add` exists only with it                                                      |
