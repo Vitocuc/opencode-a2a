@@ -169,6 +169,9 @@ export const RemoteCard = Schema.Struct({
     Schema.Struct({ id: Schema.String, name: Schema.String, description: Schema.String.pipe(optional) }),
   ).pipe(optional),
   securitySchemes: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
+  /** The scopes each scheme needs: 1.0's `securityRequirements`, 0.3's `security`. */
+  securityRequirements: Schema.Unknown.pipe(optional),
+  security: Schema.Unknown.pipe(optional),
 }).annotate({ identifier: "A2A.RemoteCard" })
 export type RemoteCard = typeof RemoteCard.Type
 

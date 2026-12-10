@@ -3234,8 +3234,26 @@ export type ExperimentalConfigUpdateInput = {
                   readonly clientSecret: string
                   readonly scopes?: ReadonlyArray<string> | undefined
                 }
+              | {
+                  readonly type: "oidc"
+                  readonly issuer: string
+                  readonly clientId: string
+                  readonly clientSecret?: string | undefined
+                  readonly flow?: "authorizationCode" | "clientCredentials" | undefined
+                  readonly scopes?: ReadonlyArray<string> | undefined
+                  readonly callbackPort?: number | undefined
+                }
             )
           | undefined
+        readonly tls?:
+          | {
+              readonly cert?: string | undefined
+              readonly key?: string | undefined
+              readonly passphrase?: string | undefined
+              readonly ca?: string | undefined
+            }
+          | undefined
+        readonly origins?: ReadonlyArray<string> | undefined
         readonly extensions?: ReadonlyArray<string> | undefined
         readonly jwks?: string | undefined
         readonly enabled?: boolean | undefined

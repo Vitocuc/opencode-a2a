@@ -26,10 +26,28 @@ export const Auth = Schema.Union([
     clientSecret: secret("The client secret"),
     scopes: Schema.Array(Schema.String).pipe(optional).annotate({ description: "Scopes to request" }),
   }),
+  Schema.Struct({
+    type: Schema.Literal("oidc"),
+    issuer: Schema.String.annotate({
+      description:
+        "The OpenID provider's issuer URL, such as https://login.example.com. Its discovery document must name this same issuer, so a changed card can't move the sign-in elsewhere",
+    }),
+    clientId: secret("The client ID the provider registered for OpenCode"),
+    clientSecret: secret("The client secret, for a confidential client").pipe(optional),
+    flow: Schema.Literals(["authorizationCode", "clientCredentials"]).pipe(optional).annotate({
+      description:
+        "authorizationCode (default): a person signs in through the browser from OpenCode's integrations. clientCredentials: a machine identity, which needs clientSecret",
+    }),
+    scopes: Schema.Array(Schema.String).pipe(optional).annotate({ description: "Scopes to request besides openid" }),
+    callbackPort: PositiveInt.pipe(optional).annotate({
+      description:
+        "Port of the sign-in's local callback, http://127.0.0.1:<port>/callback, for a provider that only accepts a registered redirect URI. Default: any free port",
+    }),
+  }),
 ]).annotate({
   identifier: "ConfigA2A.Auth",
   description:
-    "How to authenticate to the agent: bearer, basic, apiKey (a header) or oauth2 (client credentials, the token is fetched and renewed)",
+    "How to authenticate to the agent: bearer, basic, apiKey (a header), oauth2 (client credentials, the token is fetched and renewed) or oidc (OpenID Connect: a browser sign-in, or client credentials)",
 })
 export type Auth = typeof Auth.Type
 
@@ -115,7 +133,28 @@ const Scheme = Schema.Union([
     oauth2SecurityScheme: Schema.Struct({ flows: Schema.Struct({ clientCredentials: ClientCredentials }) }),
   }),
   Schema.Struct({ type: Schema.Literal("oauth2"), flows: Schema.Struct({ clientCredentials: ClientCredentials }) }),
+  Schema.Struct({ openIdConnectSecurityScheme: Schema.Struct({ openIdConnectUrl: Schema.String }) }),
+  Schema.Struct({ type: Schema.Literal("openIdConnect"), openIdConnectUrl: Schema.String }),
 ])
+
+// The scopes each scheme asks for: 1.0 lists them under `schemes`, 0.3 maps each scheme to its scopes.
+const V1Requirements = Schema.Array(
+  Schema.Struct({
+    schemes: Schema.Record(Schema.String, Schema.Struct({ list: Schema.Array(Schema.String).pipe(optional) })),
+  }),
+)
+const V03Requirements = Schema.Array(Schema.Record(Schema.String, Schema.Array(Schema.String)))
+
+function requiredScopes(requirements: unknown): ReadonlyArray<Readonly<Record<string, readonly string[]>>> {
+  const v1 = Schema.decodeUnknownOption(V1Requirements)(requirements)
+  if (Option.isSome(v1))
+    return v1.value.map((requirement) =>
+      Object.fromEntries(Object.entries(requirement.schemes).map(([key, value]) => [key, value.list ?? []])),
+    )
+  return Option.getOrElse(Schema.decodeUnknownOption(V03Requirements)(requirements), () => [])
+}
+
+const DISCOVERY_PATH = "/.well-known/openid-configuration"
 
 const MutualTls = Schema.Union([
   Schema.Struct({ mtlsSecurityScheme: Schema.Unknown }),
@@ -128,12 +167,18 @@ const MutualTls = Schema.Union([
  * schemes it skipped, such as an API key outside a header or an OAuth2 flow that needs a person to sign in.
  * `mutualTls` says the card asks for a client certificate, which the user configures under `tls`.
  */
-export function proposeAuth(name: string, securitySchemes: Readonly<Record<string, unknown>>) {
+export function proposeAuth(
+  name: string,
+  securitySchemes: Readonly<Record<string, unknown>>,
+  securityRequirements: unknown = [],
+) {
   const prefix = `A2A_${name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`
+  const requirements = requiredScopes(securityRequirements)
+  const scopes = (key: string) => [...new Set(requirements.flatMap((requirement) => requirement[key] ?? []))]
   const proposals = Object.entries(securitySchemes).map(([key, value]) => ({
     key,
     auth: Schema.decodeUnknownOption(Scheme)(value).pipe(
-      Option.flatMap((scheme) => Option.fromUndefinedOr(authFor(prefix, scheme))),
+      Option.flatMap((scheme) => Option.fromUndefinedOr(authFor(prefix, scheme, scopes(key)))),
       Option.getOrUndefined,
     ),
   }))
@@ -154,7 +199,24 @@ export function proposeAuth(name: string, securitySchemes: Readonly<Record<strin
   }
 }
 
-function authFor(prefix: string, scheme: typeof Scheme.Type): Auth | undefined {
+function authFor(prefix: string, scheme: typeof Scheme.Type, scopes: readonly string[]): Auth | undefined {
+  const discovery =
+    "openIdConnectSecurityScheme" in scheme
+      ? scheme.openIdConnectSecurityScheme.openIdConnectUrl
+      : "openIdConnectUrl" in scheme
+        ? scheme.openIdConnectUrl
+        : undefined
+  // The issuer is written into the config, where the user approves it; later cards can't move it.
+  if (discovery !== undefined) {
+    if (!discovery.endsWith(DISCOVERY_PATH)) return undefined
+    const wanted = scopes.filter((scope) => scope !== "openid")
+    return {
+      type: "oidc",
+      issuer: discovery.slice(0, -DISCOVERY_PATH.length),
+      clientId: `{env:${prefix}_CLIENT_ID}`,
+      ...(wanted.length > 0 ? { scopes: wanted } : {}),
+    }
+  }
   const http =
     "httpAuthSecurityScheme" in scheme ? scheme.httpAuthSecurityScheme : "scheme" in scheme ? scheme : undefined
   if (http?.scheme.toLowerCase() === "bearer") return { type: "bearer", token: `{env:${prefix}_TOKEN}` }
@@ -175,12 +237,12 @@ function authFor(prefix: string, scheme: typeof Scheme.Type): Auth | undefined {
         ? scheme.flows.clientCredentials
         : undefined
   if (!flow) return undefined
-  const scopes = Object.keys(flow.scopes ?? {})
+  const flowScopes = Object.keys(flow.scopes ?? {})
   return {
     type: "oauth2",
     tokenUrl: flow.tokenUrl,
     clientId: `{env:${prefix}_CLIENT_ID}`,
     clientSecret: `{env:${prefix}_CLIENT_SECRET}`,
-    ...(scopes.length > 0 ? { scopes } : {}),
+    ...(flowScopes.length > 0 ? { scopes: flowScopes } : {}),
   }
 }

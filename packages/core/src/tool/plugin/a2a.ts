@@ -8,15 +8,19 @@ import { AgentCard } from "@a2a-js/sdk"
 import { A2A } from "@opencode/schema/a2a"
 import { ConfigA2A } from "@opencode/schema/config/a2a"
 import type { Document, Entry } from "@opencode/schema/config"
-import { Duration, Effect, Fiber, Schedule, Schema, Stream } from "effect"
+import { Clock, Duration, Effect, Fiber, Schedule, Schema, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { FSUtil } from "@opencode/util/fs-util"
+import { Hash } from "@opencode/util/hash"
 import { A2AClient } from "../../a2a/client.js"
 import { A2ACodec } from "../../a2a/codec.js"
+import { A2AOidc } from "../../a2a/oidc.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
+import { Credential } from "../../credential.js"
 import { FileAccess } from "../../file-access.js"
 import { Flag } from "../../flag.js"
+import { Integration } from "../../integration.js"
 import { Location } from "../../location.js"
 import { Permission } from "../../permission.js"
 
@@ -118,8 +122,50 @@ export const Plugin = {
     const scope = yield* Effect.scope
     // Tool calls run outside the plugin's context, so they reach agents through the fetch the plugin was built with.
     const fetch = yield* FetchHttpClient.Fetch
+    const credentials = yield* Credential.Service
+    const run = Effect.runPromiseWith(yield* Effect.context())
+    // OpenID sign-ins talk to the user's configured issuer only, with the same response size cap as agents.
+    const oidcFetch = A2AClient.limited(fetch)
+    // A browser sign-in's tokens live in the credential store, under an integration of the agent's own. A token due
+    // soon is renewed first; one the agent refused is renewed once, unless another request already did.
+    const signIn = (agent: ConfigA2A.Agent): A2AClient.SignIn | undefined => {
+      const auth = agent.auth
+      if (auth?.type !== "oidc" || auth.flow === "clientCredentials") return undefined
+      const current = credentials
+        .list(signInID(agent.url, auth))
+        .pipe(Effect.map((rows) => rows.at(-1)))
+      const renew = (stale: (value: Credential.OAuth, now: number) => boolean) =>
+        Effect.gen(function* () {
+          const row = yield* current
+          if (row?.value.type !== "oauth") return undefined
+          if (!stale(row.value, yield* Clock.currentTimeMillis)) return row.value.access
+          const renewed = yield* credentials.refresh(row.id, {
+            stale,
+            refresh: (value) => A2AOidc.refresh(auth, value, oidcFetch),
+          })
+          return renewed?.access
+        })
+      return {
+        token: () =>
+          run(
+            renew((value, now) => value.refresh !== "" && Credential.expiring(value, now, "30 seconds")).pipe(
+              // A failed renewal sends the token as it is, and the agent decides.
+              Effect.catch(() =>
+                current.pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value.access : undefined))),
+              ),
+            ),
+          ),
+        renew: (rejected) =>
+          run(
+            renew((value) => value.refresh !== "" && value.access === rejected).pipe(
+              Effect.orElseSucceed(() => undefined),
+            ),
+          ),
+      }
+    }
     const discover = (remote: A2AClient.Remote) =>
       A2AClient.discover(remote).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
+    const discoverAgent = (agent: ConfigA2A.Agent) => discover({ ...remote(agent), signIn: signIn(agent) })
     // Cards are read in the background and kept per remote, so the tool can list each agent's skill names; a config
     // change that moves an agent reads its new card. An agent whose card can't be read is listed as unreachable
     // until a call reads it.
@@ -135,7 +181,7 @@ export const Plugin = {
       yield* Effect.forEach(
         missing,
         (agent) =>
-          discover(remote(agent)).pipe(
+          discoverAgent(agent).pipe(
             Effect.timeoutOrElse({
               duration: "15 seconds",
               orElse: () => Effect.fail(new A2AClient.RequestError({ message: `${agent.url} did not answer` })),
@@ -185,6 +231,14 @@ export const Plugin = {
         return yield* new A2AClient.RequestError({
           message: `Unknown A2A agent "${agentName}". Configured: ${[...agents.keys()].join(", ")}`,
         })
+      // A browser sign-in is the user's to start, from OpenCode's integrations.
+      if (agent.auth?.type === "oidc" && agent.auth.flow !== "clientCredentials") {
+        const row = (yield* credentials.list(signInID(agent.url, agent.auth))).at(-1)
+        if (!row)
+          return yield* new A2AClient.RequestError({
+            message: `${agentName} needs the user to sign in first: ask them to connect "${agentName} (A2A)" in OpenCode's integrations`,
+          })
+      }
       yield* permission.assert({
         action: name,
         resources: [agentName],
@@ -193,7 +247,7 @@ export const Plugin = {
         ...Permission.invocation(context),
       })
       const cached = targets.get(remoteKey(agent))
-      const target = cached ?? (yield* discover(remote(agent)))
+      const target = cached ?? (yield* discoverAgent(agent))
       // A card read here for the first time adds the agent's skill names to the description from now on.
       if (!cached) {
         targets.set(remoteKey(agent), target)
@@ -212,8 +266,33 @@ export const Plugin = {
     const loaded = yield* ConfigEntryObserver.observe(
       config,
       ctx.event,
-      ctx.tool.reload().pipe(Effect.andThen(Effect.forkIn(readCards, scope)), Effect.asVoid),
+      ctx.tool.reload().pipe(
+        Effect.andThen(ctx.integration.reload()),
+        Effect.andThen(Effect.forkIn(readCards, scope)),
+        Effect.asVoid,
+      ),
     )
+
+    // Each agent that signs in through the browser gets an integration, where the user starts the sign-in.
+    yield* ctx.integration.transform((editor) => {
+      if (!flags.current().a2a.enabled) return
+      for (const [agentName, agent] of configured(loaded.entries)) {
+        const auth = agent.auth
+        if (auth?.type !== "oidc" || auth.flow === "clientCredentials") continue
+        const id = signInID(agent.url, auth)
+        if (editor.get(id)) continue
+        editor.update(id, (ref) => {
+          ref.name = `${agentName} (A2A)`
+        })
+        editor.method.update({
+          integrationID: id,
+          method: { id, type: "oauth", label: `Sign in to ${new URL(auth.issuer).host}` },
+          authorize: () =>
+            A2AOidc.authorize({ name: agentName, config: auth, methodID: Integration.MethodID.make(id), fetch: oidcFetch }),
+          refresh: (credential) => A2AOidc.refresh(auth, credential, oidcFetch),
+        })
+      }
+    })
 
     yield* ctx.tool
       .transform((editor) => {
@@ -241,10 +320,11 @@ export const Plugin = {
                 })
               // A card that declares security gets credentials for the first scheme OpenCode supports, read from
               // environment variables the user sets, so no secret is written to the config.
-              const proposal = ConfigA2A.proposeAuth(
-                added,
-                (AgentCard.toJSON(target.card) as { securitySchemes?: Record<string, unknown> }).securitySchemes ?? {},
-              )
+              const json = AgentCard.toJSON(target.card) as {
+                securitySchemes?: Record<string, unknown>
+                securityRequirements?: unknown
+              }
+              const proposal = ConfigA2A.proposeAuth(added, json.securitySchemes ?? {}, json.securityRequirements)
               const environment = proposal.environment
               const agent = new ConfigA2A.Agent({ url: input.url, ...(proposal.auth ? { auth: proposal.auth } : {}) })
               // No `save`: each agent is approved on its own.
@@ -259,6 +339,8 @@ export const Plugin = {
                   skills: (target.card.skills ?? []).map((skill) => skill.name),
                   environment,
                   ...(proposal.auth ? { auth: proposal.auth.type } : {}),
+                  // The user approves the exact issuer they will sign in at; the card can't move it later.
+                  ...(proposal.auth?.type === "oidc" ? { issuer: proposal.auth.issuer } : {}),
                   ...(proposal.unsupported.length > 0 ? { unsupported: proposal.unsupported } : {}),
                   ...(proposal.mutualTls ? { mutualTls: true } : {}),
                 },
@@ -297,6 +379,11 @@ export const Plugin = {
                   `Added the A2A agent "${added}" to the global config. Call it with the a2a tool (agent: "${added}").`,
                   ...(environment.length > 0
                     ? [`It needs authentication: ask the user to set ${environment.join(" and ")} before calling it.`]
+                    : []),
+                  ...(proposal.auth?.type === "oidc"
+                    ? [
+                        `Then the user signs in at ${proposal.auth.issuer} by connecting "${added} (A2A)" in OpenCode's integrations.`,
+                      ]
                     : []),
                   ...(proposal.mutualTls
                     ? [
@@ -444,6 +531,14 @@ function remote(agent: ConfigA2A.Agent): A2AClient.Remote {
     extensions: agent.extensions,
     jwks: agent.jwks,
   }
+}
+
+/**
+ * The integration that holds an agent's browser sign-in. It changes with the URL, issuer or client, so tokens are
+ * never sent to an agent, or renewed at an issuer, other than the ones they were issued for.
+ */
+function signInID(url: string, auth: A2AOidc.Config) {
+  return Integration.ID.make(`a2a_${Hash.sha256([url, auth.issuer, auth.clientId].join("\u0000")).slice(0, 16)}`)
 }
 
 /** Cards and clients are kept per remote, so a config change to an agent's URL or credentials reads its card again. */

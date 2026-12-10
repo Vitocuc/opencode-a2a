@@ -28,10 +28,16 @@ export default Runtime.handler(
     // Without --header, credentials for the card's first supported scheme, read from environment variables.
     const proposal =
       Object.keys(headers).length === 0
-        ? ConfigA2A.proposeAuth(name, card.card.securitySchemes ?? {})
+        ? ConfigA2A.proposeAuth(
+            name,
+            card.card.securitySchemes ?? {},
+            card.card.securityRequirements ?? card.card.security,
+          )
         : { auth: undefined, environment: [], unsupported: [], mutualTls: false }
     process.stdout.write(describe(name, input.url, card) + EOL)
     if (proposal.auth) process.stdout.write(`Auth:     ${proposal.auth.type}${EOL}`)
+    // The issuer is pinned in the config, so the user approves exactly where they will sign in.
+    if (proposal.auth?.type === "oidc") process.stdout.write(`Issuer:   ${proposal.auth.issuer}${EOL}`)
     if (!proposal.auth && proposal.unsupported.length > 0)
       process.stdout.write(
         `Warning: the card asks for authentication OpenCode can't set up (${proposal.unsupported.join(", ")}). Add it with --header <Header>=<ENV_VAR>.${EOL}`,

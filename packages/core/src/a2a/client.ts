@@ -32,6 +32,7 @@ import { Effect, Schema, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { A2ACodec } from "./codec.js"
 import { A2AGuard } from "./guard.js"
+import { A2AOidc } from "./oidc.js"
 
 /**
  * OpenCode's A2A client: a thin Effect wrapper around `@a2a-js/sdk`'s client, which speaks 1.0 and, through its
@@ -60,10 +61,20 @@ export interface Remote {
   readonly tls?: ConfigA2A.Tls
   /** Origins besides the URL's that may receive the headers, credentials and client certificate. */
   readonly origins?: readonly string[]
+  /** The signed-in user's tokens, for an `oidc` auth with the authorization code flow. */
+  readonly signIn?: SignIn
   /** URIs of A2A extensions to ask the agent to use. */
   readonly extensions?: readonly string[]
   /** A JSON Web Key Set URL. When set, the card must be signed with one of its keys. */
   readonly jwks?: string
+}
+
+/** Access tokens from a browser sign-in, which OpenCode's credential store keeps and renews. */
+export interface SignIn {
+  /** The current access token, renewed when it is due; undefined until the user signs in. */
+  readonly token: () => Promise<string | undefined>
+  /** A token to replace one the agent refused, or undefined when only a new sign-in helps. */
+  readonly renew: (rejected: string | undefined) => Promise<string | undefined>
 }
 
 /** An Agent Card in the SDK's 1.0 shape; a 0.3 card is translated into it. */
@@ -330,13 +341,13 @@ function agentFetch(fetch: typeof globalThis.fetch, remote: Remote) {
         { preconnect: fetch.preconnect },
       )
       if (!remote.auth) return configured
-      return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, plain))
+      return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, remote.signIn, plain))
     }),
   )
 }
 
 /** OpenCode's fetch with the response size cap, and without Bun's request timeout. */
-function limited(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
+export function limited(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
   return Object.assign(
     async (input: string | URL | Request, init?: RequestInit) =>
       // Bun's fetch ends a request after five quiet minutes; a blocking send or a stream may wait longer.
@@ -348,31 +359,55 @@ function limited(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
 const TokenResponse = Schema.Struct({ access_token: Schema.String, expires_in: Schema.Number.pipe(Schema.optional) })
 
 /**
- * The credentials for each request. An OAuth2 client credentials token is fetched on first use, kept until shortly
- * before it expires, and fetched again when the agent answers 401.
+ * The credentials for each request. A client credentials token, OAuth2 or OpenID, is fetched on first use, kept until
+ * shortly before it expires, and fetched again when the agent answers 401. A signed-in user's token comes from the
+ * credential store; without a sign-in the request goes out anonymous, and the agent decides.
  */
-function authentication(auth: ConfigA2A.Auth, fetch: typeof globalThis.fetch): AuthenticationHandler {
-  if (auth.type !== "oauth2") {
-    const headers: Record<string, string> =
-      auth.type === "bearer"
-        ? { Authorization: `Bearer ${auth.token}` }
-        : auth.type === "basic"
-          ? { Authorization: `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString("base64")}` }
-          : { [auth.header]: auth.key }
-    return { headers: async () => headers, shouldRetryWithHeaders: async () => undefined }
+function authentication(
+  auth: ConfigA2A.Auth,
+  signIn: SignIn | undefined,
+  fetch: typeof globalThis.fetch,
+): AuthenticationHandler {
+  if (auth.type === "oidc" && auth.flow !== "clientCredentials")
+    return {
+      headers: async () => bearer(await signIn?.token()),
+      shouldRetryWithHeaders: async (request, response) => {
+        if (response.status !== 401 || !signIn) return undefined
+        const sent = new Headers(request.headers).get("authorization")?.replace(/^Bearer\s+/i, "")
+        const renewed = await signIn.renew(sent)
+        return renewed && renewed !== sent ? bearer(renewed) : undefined
+      },
+    }
+  if (auth.type === "oauth2" || auth.type === "oidc") {
+    const cache: { token?: Promise<{ readonly value: string; readonly expires: number }> } = {}
+    const token = async (renew: boolean) => {
+      const current = renew ? undefined : await cache.token?.catch(() => undefined)
+      if (current && current.expires > Date.now()) return current.value
+      cache.token =
+        auth.type === "oauth2"
+          ? requestToken(auth, fetch)
+          : A2AOidc.clientCredentials(auth, fetch).then((body) => ({
+              value: body.access_token,
+              expires: Date.now() + ((body.expires_in ?? 3600) - 30) * 1000,
+            }))
+      return (await cache.token).value
+    }
+    return {
+      headers: async () => bearer(await token(false)),
+      shouldRetryWithHeaders: async (_, response) => (response.status === 401 ? bearer(await token(true)) : undefined),
+    }
   }
-  const cache: { token?: Promise<{ readonly value: string; readonly expires: number }> } = {}
-  const token = async (renew: boolean) => {
-    const current = renew ? undefined : await cache.token?.catch(() => undefined)
-    if (current && current.expires > Date.now()) return current.value
-    cache.token = requestToken(auth, fetch)
-    return (await cache.token).value
-  }
-  return {
-    headers: async () => ({ Authorization: `Bearer ${await token(false)}` }),
-    shouldRetryWithHeaders: async (_, response) =>
-      response.status === 401 ? { Authorization: `Bearer ${await token(true)}` } : undefined,
-  }
+  const headers: Record<string, string> =
+    auth.type === "bearer"
+      ? bearer(auth.token)
+      : auth.type === "basic"
+        ? { Authorization: `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString("base64")}` }
+        : { [auth.header]: auth.key }
+  return { headers: async () => headers, shouldRetryWithHeaders: async () => undefined }
+}
+
+function bearer(token: string | undefined): Record<string, string> {
+  return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
 async function requestToken(auth: Extract<ConfigA2A.Auth, { type: "oauth2" }>, fetch: typeof globalThis.fetch) {

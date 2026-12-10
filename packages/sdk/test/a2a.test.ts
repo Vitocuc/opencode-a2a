@@ -9,6 +9,7 @@ import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { A2ACodec } from "@opencode/core/a2a/codec"
 import { Effect, Schedule, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
+import { provider as oidcProvider } from "../../core/test/fixture/a2a-oidc-provider"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "@opencode/server/fetch"
@@ -1236,6 +1237,149 @@ it.live(
       expect(answered).toMatchObject({ id: last.statusUpdate.taskId, status: { state: "TASK_STATE_COMPLETED" } })
       expect(answered.artifacts?.[0]?.parts).toEqual([{ text: "Question done" }])
       expect(JSON.stringify((yield* llm.requests()).at(-1))).toContain("Red")
+    }),
+  20_000,
+)
+
+// The user signs in through the agent's integration, against a local OpenID provider, and the agent gets their token.
+it.live(
+  "signs in to an OpenID Connect agent from its integration and sends the user's token",
+  () =>
+    Effect.gen(function* () {
+      const idp = yield* oidcProvider
+      const dir = (yield* tmpdirScoped("opencode-a2a-oidc-")).path
+      const project = path.join(dir, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project, { recursive: true })
+        await fs.writeFile(
+          path.join(project, "opencode.json"),
+          JSON.stringify({
+            experimental: { a2a: true },
+            a2a: {
+              agents: {
+                secure: {
+                  url: "https://secure.example/",
+                  auth: { type: "oidc", issuer: idp.issuer, clientId: "client-1", scopes: ["agent:call"] },
+                },
+              },
+            },
+          }),
+        )
+      })
+      const seen: (string | null)[] = []
+      const agent = async (request: Request) => {
+        seen.push(request.headers.get("authorization"))
+        if (request.method === "GET")
+          return Response.json({
+            name: "Secure",
+            supportedInterfaces: [
+              { url: "https://secure.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+            ],
+          })
+        const body = await request.json()
+        if (request.headers.get("authorization") !== "Bearer access-1")
+          return new Response("unauthorized", { status: 401 })
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { message: { messageId: "m1", role: "ROLE_AGENT", parts: [{ text: "Hello, Ana" }] } },
+        })
+      }
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      yield* llm.serve((request) => {
+        if (request.tools.length === 0) return TestLLM.text("Title", "title")
+        if (JSON.stringify(request.messages).split("call-secure").length - 1 >= 2) return TestLLM.text("Done", "done")
+        return TestLLM.toolCall("call-secure", "a2a", { agent: "secure", message: "Greet me" })
+      })
+      const handler = yield* ServerFetch.make(
+        {
+          app: { version: "test" },
+          database: { path: path.join(dir, "opencode.db") },
+          config: {
+            directory: path.join(dir, "global"),
+            project: true,
+            claude: false,
+            content: JSON.stringify(provider),
+          },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+          fetch: Object.assign(
+            (input: string | URL | Request, init?: RequestInit) => {
+              const request = new Request(input, init)
+              // The provider is a real local server; only the agent is faked.
+              if (new URL(request.url).origin === idp.issuer) return fetch(input, init)
+              return agent(request)
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
+      )
+      const api = OpenCode.make({
+        baseUrl: base,
+        fetch: Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
+          preconnect: fetch.preconnect,
+        }),
+      })
+      const location = { directory: project }
+      // The sign-in check comes before the a2a permission, so only a signed-in call asks.
+      const run = async (text: string, ask: boolean) => {
+        const session = await api.session.create({ location })
+        await api.session.prompt({ sessionID: session.id, text })
+        const deadline = Date.now() + 10_000
+        while (ask) {
+          const found = (await api.permission.list({ sessionID: session.id })).find((item) => item.action === "a2a")
+          if (found) {
+            await api.permission.reply({ sessionID: session.id, requestID: found.id, decision: "always" })
+            break
+          }
+          if (Date.now() > deadline) throw new Error("the a2a call never asked permission")
+          await Bun.sleep(20)
+        }
+        await api.experimental.session.wait({ sessionID: session.id })
+        return JSON.stringify((await llm.requests().pipe(Effect.runPromise)).at(-1)?.messages)
+      }
+
+      yield* Effect.promise(async () => {
+        const deadline = Date.now() + 5_000
+        while (!(await api.model.list({ location })).data.some((m) => m.id === "fictional-chat")) {
+          if (Date.now() > deadline) throw new Error("model never loaded")
+          await Bun.sleep(20)
+        }
+        // Before signing in, the tool tells the model to ask the user, without sending anything to the agent.
+        const before = seen.length
+        expect(await run("Greet me before signing in", false)).toContain(
+          'needs the user to sign in first: ask them to connect \\"secure (A2A)\\"',
+        )
+        expect(seen.slice(before).every((value) => value === null)).toBe(true)
+
+        const integration = (await api.integration.list({ location })).data.find(
+          (item) => item.name === "secure (A2A)",
+        )
+        const method = integration?.methods.find((item) => item.type === "oauth")
+        if (!integration || !method || method.type !== "oauth") throw new Error("no sign-in integration")
+        const attempt = (
+          await api.integration.oauth.connect({ integrationID: integration.id, methodID: method.id, location })
+        ).data
+        const authorization = new URL(attempt.url)
+        expect(authorization.origin).toBe(idp.issuer)
+        expect(authorization.searchParams.get("scope")).toBe("openid agent:call")
+        // The browser: the provider redirects to the local callback, which completes the sign-in.
+        expect((await fetch(attempt.url)).status).toBe(200)
+        while (
+          (await api.integration.oauth.status({ integrationID: integration.id, attemptID: attempt.attemptID, location }))
+            .data.status === "pending"
+        ) {
+          if (Date.now() > deadline + 10_000) throw new Error("sign-in never completed")
+          await Bun.sleep(20)
+        }
+        expect(await run("Greet me", true)).toContain("Hello, Ana")
+      })
+      expect(seen.at(-1)).toBe("Bearer access-1")
+      // The tokens live in the credential store, not in the config.
+      const written = yield* Effect.promise(() => fs.readFile(path.join(project, "opencode.json"), "utf8"))
+      expect(written).not.toContain("access-1")
+      expect(written).not.toContain("refresh-1")
     }),
   20_000,
 )

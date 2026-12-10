@@ -52,15 +52,50 @@ test("proposes credentials for the first security scheme it supports, as environ
   })
   expect(
     ConfigA2A.proposeAuth("my agent", {
-      sso: { type: "openIdConnect", openIdConnectUrl: "https://sso/.well-known/openid-configuration" },
+      sso: { type: "openIdConnect", openIdConnectUrl: "https://sso.example/odd/place.json" },
       key: { type: "apiKey", in: "header", name: "X-API-Key" },
     }),
   ).toEqual({
     auth: { type: "apiKey", header: "X-API-Key", key: "{env:A2A_MY_AGENT_API_KEY}" },
     environment: ["A2A_MY_AGENT_API_KEY"],
+    // A discovery URL off the standard path names no issuer to pin.
     unsupported: ["sso"],
     mutualTls: false,
   })
+  // OpenID Connect pins the issuer, and asks for the scopes the card requires of that scheme, in either version.
+  const oidc = {
+    auth: {
+      type: "oidc",
+      issuer: "https://sso.example/realms/a",
+      clientId: "{env:A2A_S_CLIENT_ID}",
+      scopes: ["agent:call"],
+    },
+    environment: ["A2A_S_CLIENT_ID"],
+    unsupported: [],
+    mutualTls: false,
+  }
+  expect(
+    ConfigA2A.proposeAuth(
+      "s",
+      {
+        sso: {
+          openIdConnectSecurityScheme: {
+            openIdConnectUrl: "https://sso.example/realms/a/.well-known/openid-configuration",
+          },
+        },
+      },
+      [{ schemes: { sso: { list: ["openid", "agent:call"] } } }],
+    ),
+  ).toEqual(oidc)
+  expect(
+    ConfigA2A.proposeAuth(
+      "s",
+      {
+        sso: { type: "openIdConnect", openIdConnectUrl: "https://sso.example/realms/a/.well-known/openid-configuration" },
+      },
+      [{ sso: ["agent:call"] }],
+    ),
+  ).toEqual(oidc)
   expect(ConfigA2A.proposeAuth("b", { basic: { httpAuthSecurityScheme: { scheme: "Basic" } } }).auth).toEqual({
     type: "basic",
     username: "{env:A2A_B_USERNAME}",
