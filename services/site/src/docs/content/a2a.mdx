@@ -31,7 +31,7 @@ Endpoint: https://agents.example.com/rpc
 Skills:   Translate
 ```
 
-A base URL reads the card from `/.well-known/agent-card.json`. A URL with a path is used as it is. The agent needs a JSON-RPC or HTTP+JSON interface.
+A base URL reads the card from `/.well-known/agent-card.json`. A URL with a path is used as it is. The agent needs a JSON-RPC, HTTP+JSON or gRPC interface; OpenCode uses gRPC only when the card offers nothing else.
 
 | Option                  | What it does                                                 |
 | ----------------------- | ------------------------------------------------------------ |
@@ -70,10 +70,88 @@ Set A2A_TRANSLATOR_BOT_API_KEY before OpenCode calls it.
 | HTTP basic                | `{ "type": "basic", "username", "password" }`                            | `A2A_<NAME>_USERNAME`, `A2A_<NAME>_PASSWORD`       |
 | API key in a header       | `{ "type": "apiKey", "header", "key" }`                                  | `A2A_<NAME>_API_KEY`                               |
 | OAuth2 client credentials | `{ "type": "oauth2", "tokenUrl", "clientId", "clientSecret", "scopes" }` | `A2A_<NAME>_CLIENT_ID`, `A2A_<NAME>_CLIENT_SECRET` |
+| OpenID Connect            | `{ "type": "oidc", "issuer", "clientId", "scopes" }`                     | `A2A_<NAME>_CLIENT_ID`                             |
 
 - With OAuth2, OpenCode asks the token URL for a token, keeps it until it expires, and asks for a new one when the agent answers 401.
+- With OpenID Connect, you sign in through your browser. See [Sign in with OpenID Connect](#sign-in-with-openid-connect).
+- When the card asks for mutual TLS, the command says so, and you add the client certificate under `tls`. See [Mutual TLS](#mutual-tls).
 - An agent can show signed-in callers a fuller card, with more skills. OpenCode reads it with your credentials, and keeps the public card when that fails.
-- OpenID Connect, mutual TLS, an API key in the query and other OAuth2 flows can't be set up for you. The command warns, and you add a header yourself.
+- An API key in the query and the other OAuth2 flows can't be set up for you. The command warns, and you add a header yourself.
+
+### Sign in with OpenID Connect
+
+For an agent whose card declares OpenID Connect, register OpenCode as a client with the provider, with the redirect URI `http://127.0.0.1/callback` (any port), and set the client ID. A confidential client also sets `clientSecret`.
+
+```json
+{
+  "a2a": {
+    "agents": {
+      "secure": {
+        "url": "https://agents.example.com",
+        "auth": {
+          "type": "oidc",
+          "issuer": "https://login.example.com",
+          "clientId": "{env:A2A_SECURE_CLIENT_ID}",
+          "scopes": ["agent:call"]
+        }
+      }
+    }
+  }
+}
+```
+
+Then sign in from OpenCode's integrations, where the agent shows up as `secure (A2A)`. Until you do, a call tells the model to ask you to sign in, and sends nothing to the agent.
+
+- The sign-in uses PKCE, a state and a nonce, and checks the ID token's signature, issuer, audience and expiry.
+- The provider's discovery document must name the issuer you configured, so a changed card can't move your sign-in to another provider.
+- Tokens are kept in OpenCode's credential store, never in the config, and renewed with the refresh token when they expire or the agent answers 401.
+- For a provider that accepts only one registered redirect URI, set `callbackPort`.
+- For a machine identity, set `"flow": "clientCredentials"` and `clientSecret`. No browser is involved.
+
+### Mutual TLS
+
+For an agent that asks for a client certificate, or one with a private CA, add `tls`:
+
+```json
+{
+  "a2a": {
+    "agents": {
+      "fpga": {
+        "url": "https://fpga-box.internal/",
+        "tls": {
+          "cert": "~/.config/opencode/certs/client.pem",
+          "key": "~/.config/opencode/certs/client.key",
+          "ca": "~/.config/opencode/certs/internal-ca.pem"
+        }
+      }
+    }
+  }
+}
+```
+
+- Paths are absolute or start with `~/`. Files are PEM.
+- The key file must be readable by you alone (`chmod 600`); OpenCode refuses it otherwise.
+- For an encrypted key, set `passphrase` to an `{env:VAR}` reference.
+- `ca` is added to the system's CAs. TLS verification is never turned off.
+
+### Where credentials go
+
+Your headers, credentials and client certificate are sent only to the origin of the agent's `url`. A card or a redirect that points elsewhere is refused before anything is sent, with a message that names the origin. To trust another origin, such as a separate RPC host, list it:
+
+```json
+{
+  "a2a": {
+    "agents": {
+      "translator-bot": {
+        "url": "https://agents.example.com",
+        "origins": ["https://rpc.example.com"]
+      }
+    }
+  }
+}
+```
+
+Credentials also never travel over plain HTTP, except to a loopback address such as `localhost`.
 
 ### Headers of your own
 
@@ -123,6 +201,8 @@ You can also write the entry yourself:
 | `url`         | The Agent Card URL, or a base URL whose card is at `/.well-known/agent-card.json` |
 | `headers`     | Sent with every request to the agent; use `{env:VAR}` for secrets                 |
 | `auth`        | Credentials for a scheme the card declares, as written by `opencode a2a add`      |
+| `tls`         | Client certificate, key and CA files for mutual TLS or a private CA               |
+| `origins`     | Other origins trusted with the agent's credentials                                |
 | `description` | What the agent is for, shown to the model                                         |
 | `timeout`     | Seconds to wait for the agent to finish a task, default 600                       |
 | `extensions`  | URIs of A2A extensions to ask the agent to use                                    |
@@ -278,6 +358,24 @@ The model then follows the task with the `a2a_task` tool.
 - Running out of time in `wait` leaves the task running, so the model can wait again.
 - Agents on A2A 0.3 can't list tasks.
 
+### Push notifications
+
+By default OpenCode reads a running task every 2 seconds. An agent whose card offers push notifications can tell OpenCode when the task changes instead. Turn it on by giving the address at which agents reach your OpenCode server:
+
+```json title="~/.config/opencode/opencode.json"
+{
+  "a2a": {
+    "push": { "url": "https://opencode.example.com" }
+  }
+}
+```
+
+- OpenCode gives the agent a webhook of its own for each task, under `/api/experimental/a2a/push/`, with a random token. The webhook doesn't take your server password, and nothing but the token gets in.
+- A push only wakes OpenCode, which then reads the task from the agent. A push can't change the answer, or reach another task.
+- A task started with `wait: false` is followed in the background, and the session gets a short notice when it finishes. The model reads the answer with `a2a_task`.
+- The address must be `https`, or `http` to a loopback address. OpenCode must be reachable there, for example through a reverse proxy.
+- Webhooks are removed when the wait ends, and after 24 hours at most.
+
 ## Files
 
 The `a2a` tool can send project files with a message:
@@ -415,12 +513,17 @@ The answer comes back as `hca (completed; contextId: …, taskId: …)` with the
 
 ## Troubleshooting
 
-| Symptom                                  | Check                                                                                                    |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| No `a2a` tool                            | The `a2a` flag is on, and at least one agent in `a2a.agents` is enabled                                  |
-| An agent is listed as unreachable        | Its card URL answers from this machine; internal hosts may need the VPN                                  |
-| `Unknown A2A agent`                      | The name the model used matches a key under `a2a.agents`                                                 |
-| The call fails with an HTTP error        | The agent's `headers` and `auth`, and that their `{env:VAR}` variables are set in OpenCode's environment |
-| `the card isn't signed with a key from`  | The `jwks` URL is the agent's, and the agent signs its card                                              |
-| `did not finish in time`                 | Raise the agent's `timeout`, or ask the model to start the task with `wait: false`                       |
-| Registry results but no `a2a_add` prompt | The `a2a` flag is on; `a2a_add` exists only with it                                                      |
+| Symptom                                   | Check                                                                                                    |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| No `a2a` tool                             | The `a2a` flag is on, and at least one agent in `a2a.agents` is enabled                                  |
+| An agent is listed as unreachable         | Its card URL answers from this machine; internal hosts may need the VPN                                  |
+| `Unknown A2A agent`                       | The name the model used matches a key under `a2a.agents`                                                 |
+| The call fails with an HTTP error         | The agent's `headers` and `auth`, and that their `{env:VAR}` variables are set in OpenCode's environment |
+| `the card isn't signed with a key from`   | The `jwks` URL is the agent's, and the agent signs its card                                              |
+| `did not finish in time`                  | Raise the agent's `timeout`, or ask the model to start the task with `wait: false`                       |
+| Registry results but no `a2a_add` prompt  | The `a2a` flag is on; `a2a_add` exists only with it                                                      |
+| `Refused to send the agent's credentials` | The card or a redirect points at another origin; add it to `origins` only if you trust it                |
+| `needs the user to sign in first`         | Sign in to the agent from OpenCode's integrations                                                        |
+| `restrict it with chmod 600`              | The client key file is readable by others; run `chmod 600` on it                                         |
+| A gRPC agent fails its TLS handshake      | Its card names a host, not an IP address: TLS to gRPC agents needs a host name                           |
+| Pushes never arrive                       | `a2a.push.url` reaches this server from the agent, and the agent's card offers push notifications        |
