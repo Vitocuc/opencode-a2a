@@ -227,7 +227,8 @@ export function authDetails(auth: Auth) {
 
 // Card text written into the config would have its {env:…} and {file:…} references expanded when the config is read,
 // so only values that can't hold one are proposed: RFC 6749 scope tokens and RFC 7230 header names without braces,
-// and https URLs (or http to loopback) with no query or fragment.
+// and https URLs (or http to loopback) with no query or fragment. URLs also refuse whitespace and control
+// characters, which URL parsing drops, so the prompt shows the URL OpenCode will use.
 const SCOPE = /^[\x21\x23-\x5B\x5D-\x7A\x7C\x7E]+$/
 const HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 
@@ -236,7 +237,7 @@ function plainScopes(scopes: readonly string[]) {
 }
 
 function plainURL(url: string) {
-  if (/[{}]/.test(url)) return undefined
+  if (/[{}\x00-\x20\x7f]/.test(url)) return undefined
   const parsed = URL.parse(url)
   if (!parsed || parsed.search !== "" || parsed.hash !== "" || parsed.username !== "" || parsed.password !== "")
     return undefined

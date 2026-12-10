@@ -293,6 +293,7 @@ export const Plugin = {
           if (!next) return
           const task = yield* read(target, id, next.pipe(Effect.timeout(BACKGROUND_FALLBACK), Effect.ignore))
           // Only the state and IDs go in, as data: the answer is the agent's, and the model reads it with a2a_task.
+          // The agent chooses the task ID, so <, > and & are escaped to keep it inside the background-result block.
           yield* ctx.session
             .synthetic({
               sessionID,
@@ -300,7 +301,7 @@ export const Plugin = {
               description: `${agentName}'s task is ${task.status.state}`,
               text: BackgroundResult.render(
                 `kind="a2a" state="${task.status.state}"`,
-                `A task you started with wait: false is ${task.status.state}. Read it with the a2a_task tool: ${JSON.stringify({ agent: agentName, action: "get", taskId: id })}`,
+                `A task you started with wait: false is ${task.status.state}. Read it with the a2a_task tool: ${JSON.stringify({ agent: agentName, action: "get", taskId: id }).replace(/[<>&]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
               ),
               metadata: { source: "a2a", agent: agentName, taskId: id, state: task.status.state },
             })

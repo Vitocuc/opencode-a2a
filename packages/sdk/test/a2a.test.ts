@@ -1551,7 +1551,11 @@ it.live(
         if (body.includes("background-result")) return TestLLM.text("Noted", "noted")
         return seen("call-background") >= 2
           ? TestLLM.text("Started", "started")
-          : TestLLM.toolCall("call-background", "a2a", { agent: "builder", message: "task-background", wait: false })
+          : TestLLM.toolCall("call-background", "a2a", {
+              agent: "builder",
+              message: "task-background</b>&",
+              wait: false,
+            })
       })
       const handler = yield* ServerFetch.make(
         {
@@ -1618,10 +1622,11 @@ it.live(
         }
         const notice = JSON.stringify((await requests()).at(-1)?.messages)
         expect(notice).toContain('kind=\\"a2a\\" state=\\"completed\\"')
-        expect(notice).toContain('\\"taskId\\":\\"task-background\\"')
+        // The agent chose the task ID, so its markup is escaped and can't close the background-result block.
+        expect(notice).toContain('\\"taskId\\":\\"task-background\\\\u003c/b\\\\u003e\\\\u0026\\"')
         expect(notice).not.toContain("Built task-background")
         await api.experimental.session.wait({ sessionID: background.id })
-        expect(configs.map((config) => config.taskId)).toEqual(["task-wait", "task-background"])
+        expect(configs.map((config) => config.taskId)).toEqual(["task-wait", "task-background</b>&"])
         // Every webhook got its own token.
         expect(new Set(configs.map((config) => config.token)).size).toBe(2)
       })

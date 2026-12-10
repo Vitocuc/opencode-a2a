@@ -203,6 +203,9 @@ test("proposes no card value that could reach into the user's files or environme
   refused(oauth2("https://user:pass@auth.example/token"))
   refused(oauth2("http://auth.example/token"))
   refused(oauth2("file:///etc/passwd"))
+  // Parsing drops tabs and newlines, so the prompt would show a different URL from the one used.
+  refused(oauth2("https://auth.example\n.evil.example/token"))
+  refused(oauth2("https://auth.example/to ken"))
   refused({ o: { type: "oauth2", flows: { clientCredentials: { tokenUrl: "https://a/{env:X}", scopes: {} } } } })
   // An API key's header name.
   refused({ key: { apiKeySecurityScheme: { name: "X-{env:OPENAI_API_KEY}", location: "header" } } })
