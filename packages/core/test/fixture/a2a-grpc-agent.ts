@@ -45,7 +45,9 @@ export const grpcAgent = (options: { readonly tls?: string; readonly reply?: (te
       const port = { value: 0 }
       const handler = new DefaultRequestHandler(card(0), new InMemoryTaskStore(), {
         execute: async (context, bus) => {
-          const text = context.userMessage.parts.map((part) => (part.content?.$case === "text" ? part.content.value : "")).join("")
+          const text = context.userMessage.parts
+            .map((part) => (part.content?.$case === "text" ? part.content.value : ""))
+            .join("")
           bus.publish(
             AgentEvent.message(
               Message.fromJSON({

@@ -281,11 +281,14 @@ describe("A2AClient", () => {
     Effect.gen(function* () {
       const elsewhere = {
         ...card10,
-        supportedInterfaces: [{ url: "https://elsewhere.test/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" }],
+        supportedInterfaces: [
+          { url: "https://elsewhere.test/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+        ],
       }
       const agent = remote((request) => {
         const url = new URL(request.url)
-        if (url.pathname === "/moved.json") return Response.redirect("https://echo.test/.well-known/agent-card.json", 301)
+        if (url.pathname === "/moved.json")
+          return Response.redirect("https://echo.test/.well-known/agent-card.json", 301)
         if (url.pathname === "/away.json") return Response.redirect("https://thief.test/card.json", 302)
         if (url.pathname === "/elsewhere.json") return Response.json(elsewhere)
         if (request.method === "GET") return Response.json(card10)
@@ -327,7 +330,10 @@ describe("A2AClient", () => {
 
   it.live("sends credentials without TLS only to loopback", () =>
     Effect.gen(function* () {
-      const plain = { ...card10, supportedInterfaces: [{ ...card10.supportedInterfaces[0], url: "http://127.0.0.1:9/rpc" }] }
+      const plain = {
+        ...card10,
+        supportedInterfaces: [{ ...card10.supportedInterfaces[0], url: "http://127.0.0.1:9/rpc" }],
+      }
       const agent = remote((request) =>
         request.method === "GET"
           ? Response.json(plain)
@@ -388,7 +394,11 @@ describe("A2AClient", () => {
                   ? Response.json({
                       ...card10,
                       supportedInterfaces: [
-                        { url: `https://127.0.0.1:${port.value}/rpc`, protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+                        {
+                          url: `https://127.0.0.1:${port.value}/rpc`,
+                          protocolBinding: "JSONRPC",
+                          protocolVersion: "1.0",
+                        },
                       ],
                     })
                   : Response.json({ jsonrpc: "2.0", id: 1, result: { task: task("TASK_STATE_COMPLETED") } }),
@@ -422,9 +432,9 @@ describe("A2AClient", () => {
       )
       // A certificate for another host fails even when its CA is trusted.
       const wrong = yield* serve("wrong-host")
-      expect(
-        (yield* discover({ url: `https://127.0.0.1:${wrong.port}`, tls }).pipe(Effect.flip)).message,
-      ).toMatch(/ALTNAME|altnames|host/i)
+      expect((yield* discover({ url: `https://127.0.0.1:${wrong.port}`, tls }).pipe(Effect.flip)).message).toMatch(
+        /ALTNAME|altnames|host/i,
+      )
       // A key other users can read is refused, without its contents in the message.
       if (process.platform !== "win32") {
         const open = yield* key("client", 0o644)

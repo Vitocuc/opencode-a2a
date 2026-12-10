@@ -99,7 +99,10 @@ test("proposes credentials for the first security scheme it supports, as environ
     ConfigA2A.proposeAuth(
       "s",
       {
-        sso: { type: "openIdConnect", openIdConnectUrl: "https://sso.example/realms/a/.well-known/openid-configuration" },
+        sso: {
+          type: "openIdConnect",
+          openIdConnectUrl: "https://sso.example/realms/a/.well-known/openid-configuration",
+        },
       },
       [{ sso: ["agent:call"] }],
     ),
@@ -137,9 +140,12 @@ test("proposes credentials for the first security scheme it supports, as environ
     }),
   ).toEqual({ auth: undefined, environment: [], unsupported: ["query", "code"], mutualTls: false })
   // A client certificate is the user's to configure, so mutual TLS is flagged rather than proposed.
-  expect(
-    ConfigA2A.proposeAuth("m", { cert: { mtlsSecurityScheme: {} }, legacy: { type: "mutualTLS" } }),
-  ).toEqual({ auth: undefined, environment: [], unsupported: [], mutualTls: true })
+  expect(ConfigA2A.proposeAuth("m", { cert: { mtlsSecurityScheme: {} }, legacy: { type: "mutualTLS" } })).toEqual({
+    auth: undefined,
+    environment: [],
+    unsupported: [],
+    mutualTls: true,
+  })
 })
 
 test("names the agent after its card", () => {

@@ -81,11 +81,7 @@ export function fetch(send: typeof globalThis.fetch, policy: Policy): typeof glo
     if (!get && init?.body !== undefined && init.body !== null && typeof init.body !== "string")
       throw new Error(`${url.origin} redirected a request whose body can't be sent again`)
     void response.body?.cancel()
-    return attempt(
-      new URL(location, url),
-      get ? { ...init, method: "GET", body: undefined } : init,
-      hops + 1,
-    )
+    return attempt(new URL(location, url), get ? { ...init, method: "GET", body: undefined } : init, hops + 1)
   }
   return Object.assign(
     (input: string | URL | Request, init?: RequestInit) => {

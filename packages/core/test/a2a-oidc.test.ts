@@ -127,7 +127,11 @@ describe("A2AOidc", () => {
           if (url.pathname.endsWith("agent-card.json")) return Response.json(card)
           if (authorization === "Bearer stale") return new Response("expired", { status: 401 })
           const id = JSON.parse(String(init?.body)).id
-          return Response.json({ jsonrpc: "2.0", id, result: { message: { messageId: "m", role: "ROLE_AGENT", parts: [{ text: "hi" }] } } })
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { message: { messageId: "m", role: "ROLE_AGENT", parts: [{ text: "hi" }] } },
+          })
         },
         { preconnect: fetch.preconnect },
       )

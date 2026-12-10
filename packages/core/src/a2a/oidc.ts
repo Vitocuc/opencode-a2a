@@ -290,7 +290,9 @@ async function token(
   const tokens = Schema.decodeUnknownOption(TokenResponse)(body)
   if (Option.isNone(tokens)) throw new Error(`${new URL(metadata.token_endpoint).origin} sent no access_token`)
   if (tokens.value.token_type && tokens.value.token_type.toLowerCase() !== "bearer")
-    throw new Error(`${new URL(metadata.token_endpoint).origin} sent a ${tokens.value.token_type} token, not a bearer token`)
+    throw new Error(
+      `${new URL(metadata.token_endpoint).origin} sent a ${tokens.value.token_type} token, not a bearer token`,
+    )
   return tokens.value
 }
 
@@ -311,7 +313,9 @@ async function verifyIdToken(
     requiredClaims: ["iat", "exp", "sub"],
     clockTolerance: 60,
   }).catch((error: unknown) => {
-    throw new Error(`The ID token from ${metadata.issuer} doesn't verify: ${error instanceof Error ? error.message : "invalid"}`)
+    throw new Error(
+      `The ID token from ${metadata.issuer} doesn't verify: ${error instanceof Error ? error.message : "invalid"}`,
+    )
   })
   const payload = verified.payload
   if (nonce !== undefined && (typeof payload.nonce !== "string" || !same(payload.nonce, nonce)))

@@ -25,7 +25,9 @@ export function transport(input: {
     create: async (url, card) => {
       const target = parse(url)
       if (!target.secure && !A2AGuard.isLoopback(target.hostname))
-        throw new Error(`Refused to open a gRPC channel to ${target.address} without TLS; the agent must offer https://`)
+        throw new Error(
+          `Refused to open a gRPC channel to ${target.address} without TLS; the agent must offer https://`,
+        )
       // gRPC usually listens on its own port, so the host decides here, not the whole origin.
       const trusted = [...input.policy.origins].some((origin) => new URL(origin).hostname === target.hostname)
       if (input.policy.credentials && !trusted)

@@ -46,7 +46,10 @@ describe("A2A over gRPC", () => {
       const agent = yield* grpcAgent({ tls: "server" })
       const tls = yield* clientTls
       const url = `https://localhost:${agent.port}`
-      const target = yield* connect({ url, tls, auth: { type: "bearer", token: "t0k" }, headers: { "X-Tenant": "a" } }, agent.card)
+      const target = yield* connect(
+        { url, tls, auth: { type: "bearer", token: "t0k" }, headers: { "X-Tenant": "a" } },
+        agent.card,
+      )
       expect(target).toMatchObject({ binding: "GRPC", version: "1.0" })
       expect(yield* A2AClient.send(target, say)).toMatchObject({ parts: [{ type: "text", text: "echo: hi" }] })
       expect(agent.metadata.at(-1)?.get("authorization")).toEqual(["Bearer t0k"])
@@ -118,7 +121,10 @@ describe("A2A over gRPC", () => {
         hostname: "agent.example",
         address: "agent.example:50051",
       })
-      expect(A2AGrpc.parse("https://agent.example/a2a/grpc")).toMatchObject({ secure: true, address: "agent.example:443" })
+      expect(A2AGrpc.parse("https://agent.example/a2a/grpc")).toMatchObject({
+        secure: true,
+        address: "agent.example:443",
+      })
       expect(A2AGrpc.parse("grpc://127.0.0.1:9000")).toMatchObject({ secure: false, address: "127.0.0.1:9000" })
       expect(A2AGrpc.parse("http://[::1]:9000")).toMatchObject({ secure: false, hostname: "[::1]" })
       expect(() => A2AGrpc.parse("ftp://agent.example")).toThrow("isn't a gRPC address")

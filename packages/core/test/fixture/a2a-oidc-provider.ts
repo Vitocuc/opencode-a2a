@@ -63,7 +63,8 @@ export const provider = Effect.acquireRelease(
           if (grant.get("grant_type") === "client_credentials")
             return Response.json({ access_token: "machine-token", token_type: "Bearer", expires_in: 60 })
           const code = pending.get(grant.get("code") ?? "")
-          if (!code) return Response.json({ error: "invalid_grant", error_description: "secret detail" }, { status: 400 })
+          if (!code)
+            return Response.json({ error: "invalid_grant", error_description: "secret detail" }, { status: 400 })
           pending.delete(grant.get("code") ?? "")
           // PKCE: the verifier must hash to the challenge the browser carried.
           const digest = Buffer.from(
@@ -86,4 +87,3 @@ export const provider = Effect.acquireRelease(
   }),
   (idp) => Effect.promise(() => idp.server.stop(true)),
 )
-
