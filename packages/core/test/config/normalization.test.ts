@@ -166,6 +166,15 @@ describe("ConfigNormalize", () => {
     expect(result.diagnostics.map((item) => item.path)).toEqual([["a2a", "agents", "broken"]])
   })
 
+  test("keeps the A2A push address, and drops a malformed one with a diagnostic", () => {
+    expect(normalized({ a2a: { push: { url: "https://opencode.example" } } }).encoded.a2a).toEqual({
+      push: { url: "https://opencode.example" },
+    })
+    const result = normalized({ a2a: { agents: {}, push: { url: 42 } } })
+    expect(result.encoded.a2a).toEqual({ agents: {} })
+    expect(result.diagnostics.map((item) => item.path)).toEqual([["a2a", "push"]])
+  })
+
   test("does not report canonical-equal duplicates as conflicts", () => {
     const result = normalized({
       snapshot: false,

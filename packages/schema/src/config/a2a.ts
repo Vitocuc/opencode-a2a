@@ -101,9 +101,22 @@ export class Agent extends Schema.Class<Agent>("ConfigA2A.Agent")({
   }),
 }) {}
 
+/** Where agents send push notifications about the tasks OpenCode follows. */
+export const Push = Schema.Struct({
+  url: Schema.String.annotate({
+    description:
+      "The address at which agents reach this OpenCode server, such as https://opencode.example.com. Webhooks live under it at /api/experimental/a2a/push/<id>. It must be https, or http to a loopback address",
+  }),
+}).annotate({ identifier: "ConfigA2A.Push" })
+export type Push = typeof Push.Type
+
 export class Info extends Schema.Class<Info>("Config.A2A")({
   agents: Schema.Record(Schema.String, Agent).pipe(optional).annotate({
     description: "Remote A2A agents the a2a tool can send tasks to, by name",
+  }),
+  push: Push.pipe(optional).annotate({
+    description:
+      "Push notifications from agents whose card offers them, instead of polling for a task's progress. Off unless set",
   }),
 }) {}
 

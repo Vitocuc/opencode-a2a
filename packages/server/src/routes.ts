@@ -9,6 +9,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Bus } from "@opencode/core/bus"
 import { EventLogger } from "@opencode/core/event-logger"
 import { FileSystemSearch } from "@opencode/core/filesystem/search"
+import { A2APush } from "@opencode/core/a2a/push"
 import { Credential } from "@opencode/core/credential"
 import { Config } from "@opencode/core/config"
 import { PermissionSaved } from "@opencode/core/permission/saved"
@@ -98,6 +99,8 @@ const applicationServiceNodes = [
   PtyTicket.node,
   BrowserTunnelGateway.node,
   Credential.node,
+  // Webhooks the a2a tools register and the push route wakes.
+  A2APush.node,
   WellKnown.node,
   ServerPairing.node,
   SpaceStore.node,

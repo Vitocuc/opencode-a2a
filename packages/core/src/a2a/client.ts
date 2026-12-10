@@ -3,6 +3,7 @@ export * as A2AClient from "./client.js"
 import {
   AgentCard,
   CancelTaskRequest,
+  DeleteTaskPushNotificationConfigRequest,
   GetTaskRequest,
   ListTasksRequest,
   ListTasksResponse,
@@ -11,6 +12,7 @@ import {
   StreamResponse,
   SubscribeToTaskRequest,
   Task,
+  TaskPushNotificationConfig,
   verifyAgentCardSignature,
 } from "@a2a-js/sdk"
 import {
@@ -146,7 +148,8 @@ function connectWith(access: Access, remote: Remote, card: Card) {
     const fetchImpl = access.fetch
     // gRPC needs Node-only modules, so they load only for an agent that offers nothing else.
     const bindings = card.supportedInterfaces.map((item) => item.protocolBinding.toUpperCase())
-    const grpc = bindings.includes("GRPC") && !bindings.some((binding) => binding === "JSONRPC" || binding === "HTTP+JSON")
+    const grpc =
+      bindings.includes("GRPC") && !bindings.some((binding) => binding === "JSONRPC" || binding === "HTTP+JSON")
     const transports = [
       new JsonRpcTransportFactory({ fetchImpl, legacyCompat }),
       new RestTransportFactory({ fetchImpl, legacyCompat }),
@@ -233,6 +236,32 @@ export const cancel = Effect.fn("A2AClient.cancel")(function* (target: Target, i
     target.client.cancelTask(CancelTaskRequest.fromJSON({ id }), options(target, signal)),
   )
   return yield* decodeTask(target, Task.toJSON(task))
+})
+
+/**
+ * Asks the agent to push a task's updates to a webhook, which it calls with the token. The config takes the webhook's
+ * ID, so it can be deleted without trusting the agent to echo one.
+ */
+export const watch = Effect.fn("A2AClient.watch")(function* (
+  target: Target,
+  input: { readonly taskId: string; readonly id: string; readonly url: string; readonly token: string },
+) {
+  yield* call(target, (signal) =>
+    target.client.createTaskPushNotificationConfig(TaskPushNotificationConfig.fromJSON(input), options(target, signal)),
+  )
+})
+
+/** Deletes a push config made with `watch`. */
+export const unwatch = Effect.fn("A2AClient.unwatch")(function* (
+  target: Target,
+  input: { taskId: string; id: string },
+) {
+  yield* call(target, (signal) =>
+    target.client.deleteTaskPushNotificationConfig(
+      DeleteTaskPushNotificationConfigRequest.fromJSON(input),
+      options(target, signal),
+    ),
+  )
 })
 
 export interface ListInput {

@@ -1353,9 +1353,7 @@ it.live(
         )
         expect(seen.slice(before).every((value) => value === null)).toBe(true)
 
-        const integration = (await api.integration.list({ location })).data.find(
-          (item) => item.name === "secure (A2A)",
-        )
+        const integration = (await api.integration.list({ location })).data.find((item) => item.name === "secure (A2A)")
         const method = integration?.methods.find((item) => item.type === "oauth")
         if (!integration || !method || method.type !== "oauth") throw new Error("no sign-in integration")
         const attempt = (
@@ -1367,8 +1365,13 @@ it.live(
         // The browser: the provider redirects to the local callback, which completes the sign-in.
         expect((await fetch(attempt.url)).status).toBe(200)
         while (
-          (await api.integration.oauth.status({ integrationID: integration.id, attemptID: attempt.attemptID, location }))
-            .data.status === "pending"
+          (
+            await api.integration.oauth.status({
+              integrationID: integration.id,
+              attemptID: attempt.attemptID,
+              location,
+            })
+          ).data.status === "pending"
         ) {
           if (Date.now() > deadline + 10_000) throw new Error("sign-in never completed")
           await Bun.sleep(20)
@@ -1380,6 +1383,187 @@ it.live(
       const written = yield* Effect.promise(() => fs.readFile(path.join(project, "opencode.json"), "utf8"))
       expect(written).not.toContain("access-1")
       expect(written).not.toContain("refresh-1")
+    }),
+  20_000,
+)
+
+// A remote agent pushes task updates to the server's webhook: a push wakes a waiting a2a call, and a task left running
+// with wait: false tells its session once it settles. The server has a password, which agents never get.
+it.live(
+  "wakes on the agent's pushes and tells the session when a background task settles",
+  () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-a2a-push-")).path
+      const project = path.join(dir, "project")
+      const front = {
+        handler: (_request: Request): Response | Promise<Response> => new Response(null, { status: 503 }),
+      }
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => front.handler(request) })),
+        (server) => Effect.promise(() => server.stop(true)),
+      )
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project, { recursive: true })
+        await fs.writeFile(
+          path.join(project, "opencode.json"),
+          JSON.stringify({
+            experimental: { a2a: true },
+            permissions: [{ action: "a2a", resource: "*", effect: "allow" }],
+            a2a: {
+              agents: { builder: { url: "https://builder.example/" } },
+              push: { url: `http://127.0.0.1:${server.port}` },
+            },
+          }),
+        )
+      })
+
+      type Pushed = { url: string; token: string; taskId: string }
+      const tasks = new Map<string, string>()
+      const configs: Pushed[] = []
+      const deleted: string[] = []
+      const refused: Record<string, number> = {}
+      const reads: string[] = []
+      const task = (id: string) => ({
+        id,
+        contextId: "ctx-1",
+        status: { state: tasks.get(id) },
+        ...(tasks.get(id) === "TASK_STATE_COMPLETED"
+          ? { artifacts: [{ artifactId: "out", parts: [{ text: `Built ${id}` }] }] }
+          : {}),
+      })
+      const push = (config: Pushed, headers: Record<string, string>, taskId = config.taskId) =>
+        fetch(config.url, {
+          method: "POST",
+          headers: { "content-type": "application/a2a+json", ...headers },
+          body: JSON.stringify({ statusUpdate: { taskId, contextId: "ctx-1", status: { state: tasks.get(taskId) } } }),
+        }).then((response) => response.status)
+      // The task finishes once its webhook is set; forged pushes go first, then the real one.
+      const finish = async (config: Pushed) => {
+        tasks.set(config.taskId, "TASK_STATE_COMPLETED")
+        refused.none = await push(config, {})
+        refused.wrong = await push(config, { "x-a2a-notification-token": "forged" })
+        refused.password = await push(config, { authorization: `Basic ${btoa("opencode:server-secret")}` })
+        refused.otherTask = await push(config, { "x-a2a-notification-token": config.token }, "elsewhere")
+        refused.accepted = await push(config, { authorization: `Bearer ${config.token}` })
+      }
+      const agent = async (request: Request) => {
+        if (request.method === "GET")
+          return Response.json({
+            name: "Builder",
+            capabilities: { pushNotifications: true },
+            supportedInterfaces: [
+              { url: "https://builder.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+            ],
+          })
+        const body = await request.json()
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: body.id, result })
+        if (body.method === "SendMessage") {
+          const id = body.params.message.parts[0].text
+          tasks.set(id, "TASK_STATE_WORKING")
+          return reply({ task: task(id) })
+        }
+        if (body.method === "GetTask") {
+          reads.push(body.params.id)
+          return reply(task(body.params.id))
+        }
+        if (body.method === "CreateTaskPushNotificationConfig") {
+          const config = { url: body.params.url, token: body.params.token, taskId: body.params.taskId }
+          configs.push(config)
+          setTimeout(() => void finish(config), 20)
+          return reply(body.params)
+        }
+        if (body.method === "DeleteTaskPushNotificationConfig") {
+          deleted.push(body.params.taskId)
+          return reply({})
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } })
+      }
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      yield* llm.serve((request) => {
+        if (request.tools.length === 0) return TestLLM.text("Title", "title")
+        const body = JSON.stringify(request.messages)
+        const seen = (id: string) => body.split(id).length - 1
+        if (body.includes("Build and wait"))
+          return seen("call-wait") >= 2
+            ? TestLLM.text("Waited", "done")
+            : TestLLM.toolCall("call-wait", "a2a", { agent: "builder", message: "task-wait" })
+        if (body.includes("background-result")) return TestLLM.text("Noted", "noted")
+        return seen("call-background") >= 2
+          ? TestLLM.text("Started", "started")
+          : TestLLM.toolCall("call-background", "a2a", { agent: "builder", message: "task-background", wait: false })
+      })
+      const handler = yield* ServerFetch.make(
+        {
+          app: { version: "test" },
+          password: "server-secret",
+          database: { path: path.join(dir, "opencode.db") },
+          config: {
+            directory: path.join(dir, "global"),
+            project: true,
+            claude: false,
+            content: JSON.stringify(provider),
+          },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+          fetch: Object.assign(
+            (input: string | URL | Request, init?: RequestInit) => {
+              const request = new Request(input, init)
+              if (new URL(request.url).hostname === "builder.example") return agent(request)
+              return fetch(input, init)
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
+      )
+      front.handler = handler
+      const api = OpenCode.make({
+        baseUrl: base,
+        fetch: Object.assign(
+          (input: string | URL | Request, init?: RequestInit) => {
+            const request = new Request(input, init)
+            request.headers.set("authorization", `Basic ${btoa("opencode:server-secret")}`)
+            return handler(request)
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      })
+      const location = { directory: project }
+      const requests = () => llm.requests().pipe(Effect.runPromise)
+
+      yield* Effect.promise(async () => {
+        const deadline = Date.now() + 5_000
+        while (!(await api.model.list({ location })).data.some((m) => m.id === "fictional-chat")) {
+          if (Date.now() > deadline) throw new Error("model never loaded")
+          await Bun.sleep(20)
+        }
+        // The agent finishes only when it pushes, and without the push the call would wait 30 seconds to read again.
+        const waiting = await api.session.create({ location })
+        await api.session.prompt({ sessionID: waiting.id, text: "Build and wait" })
+        await api.experimental.session.wait({ sessionID: waiting.id })
+        expect(JSON.stringify((await requests()).at(-1)?.messages)).toContain("Built task-wait")
+        expect(reads.filter((id) => id === "task-wait")).toHaveLength(2)
+        expect(refused).toEqual({ none: 401, wrong: 401, password: 401, otherTask: 400, accepted: 204 })
+        expect(new URL(configs[0]!.url).pathname).toStartWith("/api/experimental/a2a/push/")
+        expect(deleted).toContain("task-wait")
+
+        // A task left running: the session hears once it settles, with the IDs to read it but not its answer.
+        const background = await api.session.create({ location })
+        await api.session.prompt({ sessionID: background.id, text: "Build in the background" })
+        const told = Date.now() + 10_000
+        while (!JSON.stringify((await requests()).at(-1)?.messages).includes("background-result")) {
+          if (Date.now() > told) throw new Error("the session was never told")
+          await Bun.sleep(20)
+        }
+        const notice = JSON.stringify((await requests()).at(-1)?.messages)
+        expect(notice).toContain('kind=\\"a2a\\" state=\\"completed\\"')
+        expect(notice).toContain('\\"taskId\\":\\"task-background\\"')
+        expect(notice).not.toContain("Built task-background")
+        await api.experimental.session.wait({ sessionID: background.id })
+        expect(configs.map((config) => config.taskId)).toEqual(["task-wait", "task-background"])
+        // Every webhook got its own token.
+        expect(new Set(configs.map((config) => config.token)).size).toBe(2)
+      })
     }),
   20_000,
 )

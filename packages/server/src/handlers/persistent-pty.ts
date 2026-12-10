@@ -18,6 +18,7 @@ import { Socket } from "effect/socket"
 import { Api } from "../api"
 import { CorsConfig, isAllowedRequestOrigin } from "../cors"
 import { makeA2A } from "./a2a"
+import { makeA2APush } from "./a2a-push"
 import { makeArtifact } from "./artifact"
 import { makeBlob } from "./blob"
 import { makeBrowserTunnel } from "./experimental/browser-tunnel"
@@ -45,6 +46,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
     const browserTunnel = yield* makeBrowserTunnel
     const push = yield* makePush
     const a2a = yield* makeA2A
+    const a2aPush = yield* makeA2APush
 
     return handlers
       .handleRaw("media.get", (ctx) => mediaGet(ctx.params.hash, ctx.request))
@@ -87,6 +89,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handleRaw("artifacts.view", (ctx) => artifact.view(ctx.params.artifactID, ctx.query, ctx.request))
       .handleRaw("a2a.card", (ctx) => a2a.card(ctx.request))
       .handleRaw("a2a.rpc", (ctx) => a2a.rpc(ctx.request))
+      .handleRaw("a2a.push", (ctx) => a2aPush(ctx.params.id, ctx.request))
       .handle("automation.create", (ctx) => automation.create(ctx.payload))
       .handle("automation.list", (ctx) => automation.list(ctx.query))
       .handle("automation.get", (ctx) => automation.get(ctx.params.automationID))

@@ -272,9 +272,13 @@ function normalizeSkills(input: Record<string, unknown>, encoded: Record<string,
 function normalizeA2A(input: Record<string, unknown>, encoded: Record<string, unknown>, diagnostics: Diagnostic[]) {
   if (!own(input, "a2a")) return
   if (!isRecord(input.a2a)) return invalid(["a2a"], diagnostics)
-  encoded.a2a = own(input.a2a, "agents")
+  const agents = own(input.a2a, "agents")
     ? { agents: decodeMap(input.a2a.agents, ConfigA2A.Agent, ["a2a", "agents"], diagnostics, decodeEncoded) }
     : {}
+  const push = own(input.a2a, "push")
+    ? decodeEncoded(ConfigA2A.Push, input.a2a.push, ["a2a", "push"], diagnostics)
+    : undefined
+  encoded.a2a = push === undefined ? agents : { ...agents, push }
 }
 
 function normalizeMcp(input: Record<string, unknown>, encoded: Record<string, unknown>, diagnostics: Diagnostic[]) {

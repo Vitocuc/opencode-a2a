@@ -259,3 +259,37 @@ it.live("server info lists remote URLs alongside local addresses while they are 
     expect((yield* info()).urls).toEqual([base])
   }),
 )
+
+// Remote A2A agents can't hold the server password: a push reaches its webhook's handler, which checks the webhook's
+// own token, and nothing else on the path skips the password.
+it.live("lets A2A pushes past the password to their webhook's token check, and nothing else", () =>
+  Effect.gen(function* () {
+    const server = yield* ServerProcess.start<never, never>({
+      hostname: "127.0.0.1",
+      port: 0,
+      password: "secret",
+      app: { version: "test-version" },
+      database: { path: ":memory:" },
+    })
+    const base = HttpServer.formatAddress(server.address)
+    const request = (pathname: string, init?: RequestInit) => Effect.promise(() => fetch(new URL(pathname, base), init))
+
+    // The handler answers an unknown webhook itself, without the server's Basic challenge.
+    const pushed = yield* request("/api/experimental/a2a/push/unknown", {
+      method: "POST",
+      headers: { "x-a2a-notification-token": "guess" },
+      body: JSON.stringify({ statusUpdate: { taskId: "task-1" } }),
+    })
+    expect(pushed.status).toBe(401)
+    expect(pushed.headers.get("www-authenticate")).toBeNull()
+
+    for (const denied of [
+      yield* request("/api/experimental/a2a/push/unknown"),
+      yield* request("/api/experimental/a2a/push/unknown/more", { method: "POST" }),
+      yield* request("/api/experimental/a2a", { method: "POST" }),
+    ]) {
+      expect(denied.status).toBe(401)
+      expect(denied.headers.get("www-authenticate")).toBe('Basic realm="Secure Area"')
+    }
+  }),
+)

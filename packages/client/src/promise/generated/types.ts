@@ -474,6 +474,8 @@ export type ConfigA2AAuth =
 
 export type ConfigA2ATls = { cert?: string; key?: string; passphrase?: string; ca?: string }
 
+export type ConfigA2APush = { url: string }
+
 export type ConfigCompactionPercent = string
 
 export type ConfigWorktree = { directory: string }
@@ -2821,6 +2823,7 @@ export type ConfigEntry =
               timeout?: number
             }
           }
+          push?: ConfigA2APush
         }
         compaction?: {
           auto?: boolean
