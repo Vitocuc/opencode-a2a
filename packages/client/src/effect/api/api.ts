@@ -3222,6 +3222,22 @@ export type ExperimentalConfigUpdateInput = {
         readonly url: string
         readonly description?: string | undefined
         readonly headers?: { readonly [x: string]: string } | undefined
+        readonly auth?:
+          | (
+              | { readonly type: "bearer"; readonly token: string }
+              | { readonly type: "basic"; readonly username: string; readonly password: string }
+              | { readonly type: "apiKey"; readonly header: string; readonly key: string }
+              | {
+                  readonly type: "oauth2"
+                  readonly tokenUrl: string
+                  readonly clientId: string
+                  readonly clientSecret: string
+                  readonly scopes?: ReadonlyArray<string> | undefined
+                }
+            )
+          | undefined
+        readonly extensions?: ReadonlyArray<string> | undefined
+        readonly jwks?: string | undefined
         readonly enabled?: boolean | undefined
         readonly timeout?: number | undefined
       }

@@ -8,12 +8,12 @@ This document describes how OpenCode speaks the [Agent2Agent (A2A) protocol](htt
 
 OpenCode plays both A2A roles. They are independent: either works without the other.
 
-| Role             | What OpenCode does                                                                        | Code                                          |
-| ---------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- |
-| **Remote agent** | Serves an Agent Card and a JSON-RPC endpoint, so any A2A client can send it tasks.        | `packages/server/src/handlers/a2a.ts`         |
-| **Client agent** | Gives the model an `a2a` tool that sends tasks to the remote agents listed in the config. | `packages/core/src/tool/plugin/a2a.ts`        |
-| Shared           | Translates between the 0.3 and 1.0 wire dialects and one internal shape.                  | `packages/core/src/a2a/codec.ts`              |
-| Shared           | Wire types for both dialects, and the config for remote agents.                           | `packages/schema/src/a2a.ts`, `config/a2a.ts` |
+| Role             | What OpenCode does                                                                                                                               | Code                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| **Remote agent** | Serves an Agent Card and a JSON-RPC endpoint, so any A2A client can send it tasks.                                                               | `packages/server/src/handlers/a2a.ts`                                     |
+| **Client agent** | Gives the model `a2a` and `a2a_task` tools that send and follow tasks on the remote agents listed in the config, through `@a2a-js/sdk`'s client. | `packages/core/src/tool/plugin/a2a.ts`, `packages/core/src/a2a/client.ts` |
+| Shared           | Translates between the 0.3 and 1.0 wire dialects and one internal shape.                                                                         | `packages/core/src/a2a/codec.ts`                                          |
+| Shared           | Wire types for both dialects, and the config for remote agents.                                                                                  | `packages/schema/src/a2a.ts`, `config/a2a.ts`                             |
 
 ## How OpenCode elements map to A2A
 
@@ -39,12 +39,12 @@ Tasks have no table of their own. A task is read back from Session history every
   any A2A client ──(C1, C2)──▶ OpenCode as remote agent
 ```
 
-| #   | From → to                    | Request                                  | Purpose                              |
-| --- | ---------------------------- | ---------------------------------------- | ------------------------------------ |
-| C1  | A2A client → OpenCode        | `GET /api/experimental/a2a/card`         | Read the Agent Card of one Location  |
-| C2  | A2A client → OpenCode        | `POST /api/experimental/a2a` (JSON-RPC)  | Send, follow, read and cancel tasks  |
-| C3  | OpenCode `a2a` tool → remote | `GET` the remote's card URL              | Find the remote's JSON-RPC endpoint  |
-| C4  | OpenCode `a2a` tool → remote | `POST` JSON-RPC `SendMessage`, `GetTask` | Delegate one task and get its answer |
+| #   | From → to                     | Request                                                           | Purpose                                           |
+| --- | ----------------------------- | ----------------------------------------------------------------- | ------------------------------------------------- |
+| C1  | A2A client → OpenCode         | `GET /api/experimental/a2a/card`                                  | Read the Agent Card of one Location               |
+| C2  | A2A client → OpenCode         | `POST /api/experimental/a2a` (JSON-RPC)                           | Send, follow, read and cancel tasks               |
+| C3  | OpenCode `a2a` tool → remote  | `GET` the remote's card URL, and its extended card                | Find the remote's endpoint, dialect and binding   |
+| C4  | OpenCode `a2a` tools → remote | JSON-RPC or HTTP+JSON: send, stream, subscribe, get, cancel, list | Delegate tasks, follow them and get their answers |
 
 The connection from your terminal to your own OpenCode server is the normal OpenCode API, not A2A.
 
@@ -420,6 +420,8 @@ In 1.0, the A2A-specific codes (`-32001` to `-32009`) also carry a `google.rpc.E
 
 ## The client role (C3 and C4)
 
+The client is `@a2a-js/sdk`'s, pinned at 1.3.0, behind a thin Effect wrapper (`packages/core/src/a2a/client.ts`). The SDK speaks 1.0 and, through its compatibility layer (`legacyCompat`), 0.3, over JSON-RPC or HTTP+JSON. Values cross the SDK boundary as 1.0 wire JSON: `A2ACodec` writes requests that the SDK's `fromJSON` reads, and results leave through `toJSON` back into `A2ACodec`'s model. OpenCode never builds the SDK's protobuf shapes by hand.
+
 ### Config
 
 ```json
@@ -430,7 +432,7 @@ In 1.0, the A2A-specific codes (`-32001` to `-32009`) also carry a `google.rpc.E
       "python": { "url": "http://127.0.0.1:48810" },
       "fpga": {
         "url": "https://fpga-box:4096/api/experimental/a2a/card?location[directory]=/srv/fpga",
-        "headers": { "Authorization": "Basic …" },
+        "auth": { "type": "basic", "username": "opencode", "password": "{env:FPGA_PASSWORD}" },
         "description": "Builds and tests bitstreams on the FPGA box",
         "timeout": 1800
       }
@@ -442,14 +444,34 @@ In 1.0, the A2A-specific codes (`-32001` to `-32009`) also carry a `google.rpc.E
 | Field         | Meaning                                                                                |
 | ------------- | -------------------------------------------------------------------------------------- |
 | `url`         | The card URL, or a base URL where the card is read from `/.well-known/agent-card.json` |
-| `headers`     | Sent with every request to this agent, for example `Authorization`                     |
+| `headers`     | Sent with every request to this agent, the card's included                             |
+| `auth`        | Credentials for one of the card's security schemes; see Authentication                 |
+| `extensions`  | URIs of A2A extensions to ask for, sent as the extensions header of each call          |
+| `jwks`        | A JSON Web Key Set URL. When set, the card must be signed with one of its keys         |
 | `description` | Shown to the model. The card's own text never is                                       |
 | `enabled`     | `false` hides the agent                                                                |
 | `timeout`     | Seconds to wait for a task to settle, default 600                                      |
 
-The model gets the `a2a` tool only when the flag is on and at least one agent is enabled, and the `a2a_add` tool whenever the flag is on. Each config entry is read on its own, so one broken entry doesn't hide the others. A config change reloads the tool.
+The model gets the `a2a` and `a2a_task` tools only when the flag is on and at least one agent is enabled, and the `a2a_add` tool whenever the flag is on. Each config entry is read on its own, so one broken entry doesn't hide the others. A config change reloads the tools. Cards and clients are kept per remote (URL, headers, auth, extensions and jwks), so changing any of them reads the card again.
 
-### The tool
+#### Authentication
+
+`auth` is one of four shapes. Every secret is a `{env:VAR}` reference, substituted when the config is read.
+
+| `type`   | Fields                                            | Sent                                                             |
+| -------- | ------------------------------------------------- | ---------------------------------------------------------------- |
+| `bearer` | `token`                                           | `Authorization: Bearer <token>`                                  |
+| `basic`  | `username`, `password`                            | `Authorization: Basic <base64>`                                  |
+| `apiKey` | `header`, `key`                                   | `<header>: <key>`                                                |
+| `oauth2` | `tokenUrl`, `clientId`, `clientSecret`, `scopes?` | `Authorization: Bearer <token>`, from a client credentials grant |
+
+- **OAuth2:** OpenCode posts `grant_type=client_credentials` (and `scope`, when set) to `tokenUrl` with HTTP Basic client authentication. It keeps the token until 30 seconds before `expires_in`, and asks for a new one when the agent answers 401, then retries the request once. The card read and the calls share one token.
+- **Order:** the configured `headers` go first, then `auth`, then the SDK's own headers, such as `A2A-Version`, which win.
+- **Not supported:** OpenID Connect, mutual TLS, an API key in a query or cookie, and OAuth2 flows other than client credentials. A configured header still works for those that take one.
+
+### The tools
+
+#### `a2a`
 
 | Input       | Meaning                                                                       |
 | ----------- | ----------------------------------------------------------------------------- |
@@ -458,23 +480,40 @@ The model gets the `a2a` tool only when the flag is on and at least one agent is
 | `contextId` | Optional: continue an earlier remote conversation                             |
 | `taskId`    | Optional: answer a remote task that is `input-required`                       |
 | `files`     | Optional: paths of files to send with the message, 10 MB in total             |
+| `wait`      | Optional, default `true`. `false` returns as soon as the agent has the task   |
 
-Every call asks permission by default, with action `a2a` and the agent's name as the resource: it sends this conversation's text to a third party, so the default agent rules ask for it even where everything else is allowed. Answering "always" saves an allow rule for `a2a` on every agent in this project, so later calls don't ask. A config rule such as `{ "action": "a2a", "resource": "*", "effect": "allow" }` turns the question off. In a Session that an A2A client started, the prompt becomes that task's `input-required`, as any other permission does.
+#### `a2a_task`
+
+| Input       | Meaning                                           |
+| ----------- | ------------------------------------------------- |
+| `agent`     | A name from `a2a.agents`                          |
+| `action`    | `get`, `wait`, `cancel` or `list`                 |
+| `taskId`    | Required for `get`, `wait` and `cancel`           |
+| `contextId` | `list` only: tasks in this context                |
+| `state`     | `list` only: tasks in this state                  |
+| `pageToken` | `list` only: `nextPageToken` from an earlier page |
+
+- `get` reads the task once with `GetTask`.
+- `wait` follows the task as `a2a` does (see C4) until it is terminal or `input-required`. At the agent's `timeout` it fails with "did not finish task X in time; it is still running", and does **not** cancel: the model chose not to wait on it.
+- `cancel` sends `CancelTask` and returns the task. A task that can't be cancelled fails with the agent's `TASK_NOT_CANCELABLE`.
+- `list` sends `ListTasks` with a page size of 20 and returns each task's ID, context and state, and `nextPageToken`. A 0.3 agent has no list method, so the call fails.
+
+Every call to either tool asks permission by default, with action `a2a` and the agent's name as the resource: it sends this conversation's text to a third party, so the default agent rules ask for it even where everything else is allowed. Answering "always" saves an allow rule for `a2a` on every agent in this project, so later calls don't ask. A config rule such as `{ "action": "a2a", "resource": "*", "effect": "allow" }` turns the question off. In a Session that an A2A client started, the prompt becomes that task's `input-required`, as any other permission does.
 
 ### Adding remote agents
 
 Agents get into `a2a.agents` in the **global** config in three ways. Secrets are only ever written as `{env:VAR}` references.
 
-| Way                      | Who chooses                               | What it does                                                                                                                                                                       |
-| ------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Edit the config          | You                                       | As above                                                                                                                                                                           |
-| `opencode a2a add <url>` | You                                       | Reads the card (C3), shows its name, endpoint and skills, asks, and writes the agent. `--header Authorization=ENV_VAR` writes `Bearer {env:ENV_VAR}`; `--name`, `--force`, `--yes` |
-| The `a2a_add` tool       | The model proposes, you approve or reject | Reads the card (C3), asks permission, writes the agent, and waits for the config to reload so the `a2a` tool lists it in the model's next step                                     |
+| Way                      | Who chooses                               | What it does                                                                                                                                                                                                    |
+| ------------------------ | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Edit the config          | You                                       | As above                                                                                                                                                                                                        |
+| `opencode a2a add <url>` | You                                       | Reads the card (C3), shows its name, endpoint, skills and proposed auth, asks, and writes the agent. `--header Authorization=ENV_VAR` writes `Bearer {env:ENV_VAR}` and no `auth`; `--name`, `--force`, `--yes` |
+| The `a2a_add` tool       | The model proposes, you approve or reject | Reads the card (C3), asks permission, writes the agent, and waits for the config to reload so the `a2a` tool lists it in the model's next step                                                                  |
 
-The `a2a_add` tool takes the card URL (`url`) and an optional `name`; the default name is made from the card's name. It fails, writing nothing, when the name is taken, the card can't be read, or the card has no JSON-RPC interface.
+The `a2a_add` tool takes the card URL (`url`) and an optional `name`; the default name is made from the card's name. It fails, writing nothing, when the name is taken, the card can't be read, or the card has neither a JSON-RPC nor an HTTP+JSON interface.
 
-- **Permission:** action `a2a_add`, the card URL as the resource, and the agent's name, card name, endpoint and skills as metadata, which the TUI shows. The default agent rules **ask** for it even where everything else is allowed, and it offers no "always": each agent is approved on its own. A config rule can still override it.
-- **Authentication:** when the card declares `securitySchemes`, the agent is written with `Authorization: Bearer {env:A2A_<NAME>_TOKEN}`, and the model is told to ask you to set that variable.
+- **Permission:** action `a2a_add`, the card URL as the resource, and the agent's name, card name, endpoint, skills, proposed auth type and unsupported schemes as metadata, which the TUI shows. The default agent rules **ask** for it even where everything else is allowed, and it offers no "always": each agent is approved on its own. A config rule can still override it.
+- **Authentication:** `ConfigA2A.proposeAuth` reads the card's `securitySchemes`, in the 1.0 or the 0.3 shape, and takes the first one OpenCode supports. It writes an `auth` with references to `A2A_<NAME>_TOKEN`, `A2A_<NAME>_USERNAME` and `_PASSWORD`, `A2A_<NAME>_API_KEY`, or `A2A_<NAME>_CLIENT_ID` and `_CLIENT_SECRET`, where `<NAME>` is the agent name in upper case with other characters as `_`. The tool's result names the variables, and the model is told to ask you to set them. When no scheme is supported, nothing is written for auth, and the result names the schemes.
 - **Writing:** through `PATCH /api/experimental/config` with `{ "a2a": { "agents": { "<name>": { … } } } }`. A patch sets only the agents it names and leaves the rest of the file, comments included, as it was.
 - **Card text** comes from a third party. It is shown to you in the permission prompt and never written into the agent's `description`. The `a2a` tool's description shows only the card's skill names, capped and marked as data.
 
@@ -498,7 +537,7 @@ OpenCode doesn't search for agents itself. The model finds them through MCP serv
 
 ### C3: Reading the remote card
 
-With the flag on, OpenCode reads every configured agent's card in the background: when the tool plugin starts, and for any new URL after a config change. It keeps each card for that URL until the process ends. A card that can't be read within 15 seconds marks its agent unreachable; the next call to that agent reads it again.
+With the flag on, OpenCode reads every configured agent's card in the background: when the tool plugin starts, and for any new remote after a config change. It keeps each card and client for that remote until the process ends. A card that can't be read within 15 seconds marks its agent unreachable; the next call to that agent reads it again.
 
 The `a2a` tool's description lists, for each agent:
 
@@ -511,20 +550,23 @@ The first model step can come before the cards are read; the description gains t
 ```http
 GET http://127.0.0.1:48810/.well-known/agent-card.json
 A2A-Version: 1.0
-Accept: application/json
 ```
 
 - **The card URL:** a URL with a path is used as it is. A bare host gets `/.well-known/agent-card.json` added.
-- **The headers:** `A2A-Version: 1.0` is always sent, because without it a server may send a 0.3-only card. The configured headers are added and can override it.
-- **The endpoint and dialect:** among the card's JSON-RPC interfaces OpenCode prefers a 1.x one, else takes the first. A 0.3 card without `supportedInterfaces` uses its `url` with 0.3. A card without any JSON-RPC interface fails the call.
+- **Reading it:** the SDK's `DefaultAgentCardResolver` with `legacyCompat`. A 0.3 card without `supportedInterfaces` is translated into the 1.0 shape, then the card goes through `AgentCard.toJSON`/`fromJSON` once so its defaults are filled.
+- **The signature:** with `jwks` set, `verifyAgentCardSignature` checks the card's signatures against the key whose `kid` matches, read from that URL. The key set is fetched without the agent's headers or credentials, and a `jku` in the card is never followed. A card without a valid signature fails with "<card>: the card isn't signed with a key from <jwks>".
+- **The client:** `ClientFactory` with the JSON-RPC and HTTP+JSON transports, both with `legacyCompat`, preferring JSON-RPC. The SDK picks the interface; a card that lists a binding in several versions gets its 1.0 interface. The dialect is 0.3 when the chosen interface's version starts with `0.`, else 1.0. A card with neither binding fails the call.
+- **The extended card:** when `capabilities.extendedAgentCard` is set, the client asks for it (`GetExtendedAgentCard`, or `agent/getAuthenticatedExtendedCard` in 0.3) with the configured credentials. It replaces the public card when it comes back; any failure keeps the public card, since the user may not have set the credentials yet.
 
 ### C4: Sending the task
+
+Every request goes through one `fetch`: OpenCode's own, with the configured headers and `auth`, the extensions header when `extensions` is set, and no Bun request timeout, since a stream can be quiet for a long time.
 
 ```json
 {
   "jsonrpc": "2.0",
   "id": "7f3c…",
-  "method": "SendMessage",
+  "method": "SendStreamingMessage",
   "params": {
     "message": {
       "messageId": "b91e…",
@@ -533,24 +575,28 @@ Accept: application/json
       "contextId": "…",
       "taskId": "…"
     },
-    "configuration": { "returnImmediately": false }
+    "configuration": { "acceptedOutputModes": ["text/plain", "text/markdown", "application/json"] }
   }
 }
 ```
 
-- **Why not streaming:** the model gets one result per tool call, so streamed chunks would not reach it any sooner. Polling also covers remote servers that answer before the task ends despite the blocking flag.
-- **The request:** one text part, then one file part per file the model passed, with `contextId` and `taskId` only when the model passed them. A 0.3 remote gets `message/send` with `blocking: true` and no `A2A-Version` header.
+- **The request:** one text part, then one file part per file the model passed, with `contextId` and `taskId` only when the model passed them. `acceptedOutputModes` is `text/plain`, `text/markdown` and `application/json`, then the card's `defaultOutputModes`. A 0.3 remote gets `message/stream` or `message/send` (with `blocking: true`) and no `A2A-Version` header; an HTTP+JSON remote gets the matching REST call.
+- **A card that streams:** `SendStreamingMessage`. Each event updates the task: status updates replace the status, and artifact updates add or append to their artifact. The stream ends on a terminal or `input-required` state.
+- **A dropped stream:** once the task ID is known, an error or an early end of the stream doesn't fail the call. OpenCode subscribes again with `SubscribeToTask`, then reads the task with `GetTask` every 2 seconds until it settles. A 0.3 agent doesn't send the task first on resubscribe, so OpenCode never relies on that.
+- **A card that doesn't stream:** a blocking `SendMessage`, then `GetTask` every 2 seconds until the task settles. Polling also covers remote servers that answer before the task ends despite the blocking flag.
+- **`wait: false`:** a `SendMessage` with `returnImmediately: true` (0.3: `blocking: false`), and the task as it came back, within the agent's `timeout`.
 - **The result:**
   - a message counts as a completed answer;
-  - a task that is terminal or `input-required` is the answer;
-  - any other task is polled with `GetTask` every 2 seconds until it is.
-- **The timeout** stops the wait with "did not finish in time". The remote task is not cancelled.
+  - a task that is terminal or `input-required` is the answer.
+- **The timeout** stops the wait with "did not finish in time; its task X was cancelled", after sending `CancelTask` for the task. An interrupted tool call, such as a stopped Session, cancels the task the same way. The cancel itself waits at most 5 seconds and its failure is ignored.
 - **Failures:**
-  - a JSON-RPC error becomes a tool error: `<agent name>: <message> (<code>)`;
+  - an A2A error becomes a tool error: `<agent name>: <message>`, keeping the error's reason, such as `TASK_NOT_FOUND`, for callers;
   - a non-2xx HTTP status fails the call;
-  - a response over 5 MB fails the call.
+  - a response body over 5 MB fails the call; a stream is not capped as a whole, but the SDK caps each event at 4 MB.
 
 ![Animated sequence: the model calls the a2a tool, which checks config and permission, discovers the remote card once, sends a blocking SendMessage, polls GetTask every 2 seconds, and returns a summary to the model](./a2a/client-role.svg)
+
+The diagram shows the path for a card that doesn't stream.
 
 ### What the model sees
 
@@ -560,16 +606,20 @@ python (completed; contextId: e81f…, taskId: 4c2a…)
 Hello from Python (turn 1)
 ```
 
-That is the agent name, the task state, the remote IDs, and the text. The text comes from the task's artifacts, or, when it has none, from its status message: the question of an `input-required` task, or the reason for a failure. A reply message gives its own text. With these IDs the model can continue the remote conversation (`contextId`) or answer its question (`taskId`, when the state is `input-required`).
+That is the agent name, the task state, the remote IDs, and the text. The text comes from the task's artifacts, or, when it has none, from its status message: the question of an `input-required` task, or the reason for a failure. A reply message gives its own text. With these IDs the model can continue the remote conversation (`contextId`), answer its question (`taskId`, when the state is `input-required`), or follow the task with `a2a_task`.
 
 ### Files
 
-- **Sending:** each path in `files` goes through the same checks as the `read` tool (external directories, then the `read` permission), after the `a2a` permission. The files are sent inline as file parts in the target's dialect (`raw`/`filename`/`mediaType` in 1.0, `file.bytes` in 0.3), up to 10 MB in total. Over the limit the call fails before anything is sent, saying how big the files are.
+- **Sending:** each path in `files` goes through the same checks as the `read` tool (external directories, then the `read` permission), after the `a2a` permission. The files are sent inline as file parts (`raw`/`filename`/`mediaType` in 1.0; the SDK translates them for a 0.3 agent), up to 10 MB in total. Over the limit the call fails before anything is sent, saying how big the files are.
 - **Receiving:** a file part with inline bytes, in the task's artifacts or a reply message, is saved under `.opencode/a2a/<taskId>/` in the project. The output's `files` lists the saved paths, and the model sees them under "Saved files". The folder and file names keep only safe characters, so a remote name like `../x` stays inside the task's folder. Two files with the same name get `-1`, `-2`.
 - **Links:** a file part with only a URL is listed in the text by its URL. OpenCode doesn't download it.
-- **Size:** a remote answer is read up to 5 MB, so files received in one answer are smaller than that.
+- **Size:** a remote answer is read up to 5 MB, and a streamed event up to 4 MB, so files received in one answer are smaller than that.
 
-The client role does not stream, cancel, or list remote tasks.
+### Not supported
+
+- The gRPC binding: an agent that offers only gRPC fails the call.
+- Push notifications: OpenCode follows tasks by streaming or polling, never by webhook.
+- OpenID Connect and mutual TLS authentication.
 
 ## End to end: OpenCode calling OpenCode
 
@@ -580,13 +630,13 @@ you            your OpenCode (client)                remote OpenCode (server, Lo
  │ ◀── permission a2a → fpga ──┤
  │  allow   ──▶ │
  │              │ C3  GET card (first call only)  ──▶ │ card for /srv/fpga
- │              │ C4  SendMessage                  ──▶ │ new Session, prompt queued, run starts
+ │              │ C4  SendStreamingMessage         ──▶ │ new Session, prompt queued, run starts
  │              │                                      │ … shell permission asked
- │              │ ◀── task input-required + question ──┤
+ │              │ ◀── events, then input-required + question ──┤
  │ ◀── model relays the question ──┤
  │  "allow" ──▶ │
- │              │ C4  SendMessage { taskId, "allow" } ──▶ │ permission replied once, run continues
- │              │ ◀── task completed + response artifact ─┤
+ │              │ C4  SendStreamingMessage { taskId, "allow" } ──▶ │ permission replied once, run continues
+ │              │ ◀── chunks, then completed + response ──┤
  │ ◀── answer ──┤
 ```
 

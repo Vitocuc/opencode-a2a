@@ -7,8 +7,8 @@ import { OpenCode } from "@opencode/client"
 import { A2AClient } from "@opencode/core/a2a/client"
 import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { A2ACodec } from "@opencode/core/a2a/codec"
-import { Effect, Schedule } from "effect"
-import { FetchHttpClient, HttpClient } from "effect/http"
+import { Effect, Schedule, Stream } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "@opencode/server/fetch"
@@ -120,29 +120,78 @@ it.live(
       )
       expect(revalidated.status).toBe(304)
 
-      // OpenCode's own A2A client against the server, in each dialect, continuing the context it was given.
-      const http = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer))
+      // OpenCode's own A2A client against the server, in each dialect, continuing the context it was given. The
+      // client keeps the fetch it was created with, so only discovery needs the server's handler provided.
+      const calls: string[] = []
       const viaServer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(
             FetchHttpClient.Fetch,
-            Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
-              preconnect: fetch.preconnect,
-            }),
+            Object.assign(
+              async (input: string | URL | Request, init?: RequestInit) => {
+                const request = new Request(input, init)
+                if (request.method === "POST")
+                  calls.push(`${(await request.clone().json()).method} ${request.headers.get("a2a-version")}`)
+                return handler(request)
+              },
+              { preconnect: fetch.preconnect },
+            ),
           ),
         )
-      // Discovery picks 1.0 on its own; pinning the target's dialect still exercises the 0.3 client.
-      const discovered = yield* viaServer(A2AClient.discover(http, { url: cardURL }))
-      expect(discovered.version).toBe("1.0")
-      for (const version of ["0.3", "1.0"] as const) {
-        const target = { ...discovered, version }
-        const first = yield* viaServer(A2AClient.send(http, target, { text: "Say hello", timeout: "20 seconds" }))
+      const discovered = yield* viaServer(A2AClient.discover({ url: cardURL }))
+      expect(discovered).toMatchObject({
+        version: "1.0",
+        binding: "JSONRPC",
+        endpoint: expect.stringContaining("/a2a?"),
+      })
+      // The same card with its interface marked 0.3 makes the SDK use its 0.3 transport.
+      const legacy = yield* viaServer(
+        A2AClient.connect(
+          { url: cardURL },
+          {
+            ...discovered.card,
+            supportedInterfaces: discovered.card.supportedInterfaces.map((item) => ({
+              ...item,
+              protocolVersion: "0.3",
+            })),
+          },
+        ),
+      )
+      expect(legacy.version).toBe("0.3")
+      const say = (text: string, contextId?: string) => ({ parts: [{ type: "text" as const, text }], contextId })
+      for (const target of [legacy, discovered]) {
+        const first = yield* A2AClient.send(target, say("Say hello"))
         expect(first).toMatchObject({ status: { state: "completed" } })
         expect(A2ACodec.text(first)).toBe("Hello from OpenCode")
         const contextId = "contextId" in first ? first.contextId : undefined
-        const next = yield* viaServer(A2AClient.send(http, target, { text: "Again", contextId, timeout: "20 seconds" }))
+        const next = yield* A2AClient.send(target, say("Again", contextId))
         expect(next).toMatchObject({ contextId, status: { state: "completed" } })
+        // Streaming starts with the task and ends with its final status; the answer arrives as an artifact.
+        const events = Array.from(yield* A2AClient.stream(target, say("Stream it")).pipe(Stream.runCollect))
+        expect(events[0]).toMatchObject({ type: "task" })
+        expect(events.at(-1)).toMatchObject({ type: "status", status: { state: "completed" } })
+        const streamed = events.flatMap((event) => (event.type === "artifact" ? [event] : []))
+        expect(A2ACodec.text({ ...first, artifacts: [streamed.at(-1)!.artifact] } as A2ACodec.Task)).toBe(
+          "Hello from OpenCode",
+        )
+        const id = "id" in first ? first.id : ""
+        expect(yield* A2AClient.get(target, { id })).toMatchObject({ id, status: { state: "completed" } })
+        // Typed errors keep their A2A reason in both dialects.
+        expect(yield* A2AClient.cancel(target, id).pipe(Effect.flip)).toMatchObject({ reason: "TASK_NOT_CANCELABLE" })
+        expect(yield* A2AClient.get(target, { id: "ses_missing:msg_missing" }).pipe(Effect.flip)).toMatchObject({
+          reason: "TASK_NOT_FOUND",
+        })
       }
+      // Each target spoke its own dialect.
+      expect(calls).toContain("message/send 0.3")
+      expect(calls).toContain("message/stream 0.3")
+      expect(calls).toContain("SendMessage 1.0")
+      expect(calls).toContain("SendStreamingMessage 1.0")
+      // ListTasks exists only in 1.0.
+      const listed = yield* A2AClient.list(discovered, { pageSize: 2 })
+      expect(listed.tasks).toHaveLength(2)
+      expect(listed.nextPageToken).toBeString()
+      expect(yield* A2AClient.list(legacy, {}).pipe(Effect.flip)).toBeInstanceOf(A2AClient.RequestError)
 
       // Raw JSON-RPC: the answer is readable by task ID, a finished task cannot be cancelled, and errors are JSON-RPC.
       const sent = (yield* rpc("message/send", {
@@ -193,7 +242,7 @@ it.live(
         }
       }
       const first = (yield* rpc("ListTasks", { pageSize: 2 })) as ListResult
-      expect(first.result).toMatchObject({ pageSize: 2, totalSize: 5 })
+      expect(first.result).toMatchObject({ pageSize: 2, totalSize: 7 })
       expect(first.result.tasks).toHaveLength(2)
       expect(first.result.tasks[0]).not.toHaveProperty("artifacts")
       expect(first.result.tasks[0].id).toBe(sent.result.id)
@@ -202,7 +251,7 @@ it.live(
         pages.push(
           (yield* rpc("ListTasks", { pageSize: 2, pageToken: pages.at(-1)!.result.nextPageToken })) as ListResult,
         )
-      expect(new Set(pages.flatMap((page) => page.result.tasks.map((task) => task.id))).size).toBe(5)
+      expect(new Set(pages.flatMap((page) => page.result.tasks.map((task) => task.id))).size).toBe(7)
       expect(
         yield* rpc("ListTasks", { contextId: sent.result.id.split(":")[0], includeArtifacts: true }),
       ).toMatchObject({ result: { totalSize: 1, tasks: [{ artifacts: [{ name: "response" }] }] } })
@@ -387,6 +436,7 @@ it.live(
         if (request.tools.length === 0) return TestLLM.text("Title", "title")
         const body = JSON.stringify(request.messages)
         if (body.split("call-add").length - 1 >= 2) return TestLLM.text("Done", "done")
+        if (body.includes("Secure")) return TestLLM.toolCall("call-add", "a2a_add", { url: "http://secured.example/" })
         return TestLLM.toolCall("call-add", "a2a_add", {
           url: card,
           name: body.includes("Reject") ? "rejected" : "approved",
@@ -405,9 +455,24 @@ it.live(
           },
           models: { fetch: false },
           fs: { filewatcher: false },
-          // The proposed agent is this same server, so reading its card goes through the handler.
+          // The proposed agent is this same server, so reading its card goes through the handler, except for one
+          // agent whose card asks for an API key in a header.
           fetch: Object.assign(
-            (input: string | URL | Request, init?: RequestInit) => local.handler!(new Request(input, init)),
+            (input: string | URL | Request, init?: RequestInit) => {
+              const request = new Request(input, init)
+              if (new URL(request.url).host === "secured.example")
+                return Promise.resolve(
+                  Response.json({
+                    name: "Secured",
+                    supportedInterfaces: [
+                      { url: "http://secured.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+                    ],
+                    securitySchemes: { key: { apiKeySecurityScheme: { name: "X-API-Key", location: "header" } } },
+                    securityRequirements: [{ schemes: { key: { list: [] } } }],
+                  }),
+                )
+              return local.handler!(request)
+            },
             { preconnect: fetch.preconnect },
           ),
         },
@@ -467,6 +532,16 @@ it.live(
       const written = yield* Effect.promise(globalConfig)
       expect(written).toContain('"approved"')
       expect(written).toContain(card)
+      // A card that asks for an API key gets one read from an environment variable, in the header the card names.
+      const secured = yield* Effect.promise(() => propose("Secure agent", "once"))
+      expect(secured.metadata).toMatchObject({ name: "secured", auth: "apiKey", environment: ["A2A_SECURED_API_KEY"] })
+      const withKey = yield* Effect.promise(globalConfig)
+      expect(withKey).toContain('"X-API-Key"')
+      expect(withKey).toContain("{env:A2A_SECURED_API_KEY}")
+      expect(withKey).not.toContain("Bearer")
+      expect(JSON.stringify((yield* llm.requests()).at(-1)?.messages)).toContain(
+        "ask the user to set A2A_SECURED_API_KEY",
+      )
       // After the config reload, later requests offer the a2a tool for the added agent.
       const requests = yield* llm.requests()
       expect(requests.at(-1)?.tools.map((tool) => tool.name)).toContain("a2a")
@@ -621,6 +696,185 @@ it.live(
       // Over the limit nothing is sent, and the model is told why.
       expect(received.parts).toBeUndefined()
       expect(JSON.stringify((yield* llm.requests()).at(-1)?.messages)).toContain("over the 10.0 MB")
+    }),
+  20_000,
+)
+
+// A fake streaming agent: one stream drops before its task settles, another hangs past the agent's timeout, and a
+// long job is followed with a2a_task.
+it.live(
+  "follows a dropped stream, cancels a task that runs past the timeout, and manages a long job",
+  () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-a2a-stream-")).path
+      const project = path.join(dir, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project, { recursive: true })
+        await fs.writeFile(
+          path.join(project, "opencode.json"),
+          JSON.stringify({
+            experimental: { a2a: true },
+            a2a: { agents: { fake: { url: "http://fake.example/", timeout: 1 } } },
+          }),
+        )
+      })
+      const seen: { method: string; params: { id?: string; configuration?: unknown; pageSize?: number } }[] = []
+      const remote = async (request: Request) => {
+        if (request.method === "GET")
+          return Response.json({
+            name: "Fake",
+            supportedInterfaces: [
+              { url: "http://fake.example/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+            ],
+            capabilities: { streaming: true },
+            defaultOutputModes: ["text/plain", "image/png"],
+          })
+        const body = await request.json()
+        seen.push(body)
+        const frame = (result: unknown) => `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`
+        const task = (id: string, state: string, text?: string) => ({
+          id,
+          contextId: "c-1",
+          status: { state },
+          ...(text ? { artifacts: [{ artifactId: "answer", parts: [{ text }] }] } : {}),
+        })
+        const events = { headers: { "content-type": "text/event-stream" } }
+        // A send that doesn't wait gets the task as soon as it exists.
+        if (body.method === "SendMessage")
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { task: task("t-long", "TASK_STATE_WORKING") } })
+        if (body.method === "ListTasks")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tasks: [task("t-long", "TASK_STATE_WORKING")], nextPageToken: "", pageSize: 20, totalSize: 1 },
+          })
+        if (body.method === "SendStreamingMessage") {
+          const hang = JSON.stringify(body).includes("Hang")
+          const id = hang ? "t-hang" : "t-drop"
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(frame({ task: task(id, "TASK_STATE_WORKING") })))
+                // The dropped stream closes before the task settles; the hanging one never sends another event.
+                if (!hang) controller.close()
+              },
+            }),
+            events,
+          )
+        }
+        // Like a 0.3 agent, the resubscription doesn't start with the task.
+        if (body.method === "SubscribeToTask")
+          return new Response(
+            frame({
+              statusUpdate: { taskId: body.params.id, contextId: "c-1", status: { state: "TASK_STATE_COMPLETED" } },
+            }),
+            events,
+          )
+        const result =
+          body.method === "CancelTask"
+            ? task(body.params.id, "TASK_STATE_CANCELED")
+            : task(body.params.id, "TASK_STATE_COMPLETED", "Recovered answer")
+        return Response.json({ jsonrpc: "2.0", id: body.id, result })
+      }
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      // Each prompt runs its own script of tool calls, one per model step, then answers.
+      const scripts: Record<string, [string, Record<string, unknown>][]> = {
+        "Ask after a drop": [["a2a", { agent: "fake", message: "Answer after a drop" }]],
+        Hang: [["a2a", { agent: "fake", message: "Hang forever" }]],
+        "Long job": [
+          ["a2a", { agent: "fake", message: "Start the long job", wait: false }],
+          ["a2a_task", { agent: "fake", action: "list" }],
+          ["a2a_task", { agent: "fake", action: "wait", taskId: "t-long" }],
+          ["a2a_task", { agent: "fake", action: "cancel", taskId: "t-long" }],
+        ],
+      }
+      yield* llm.serve((request) => {
+        if (request.tools.length === 0) return TestLLM.text("Title", "title")
+        const body = JSON.stringify(request.messages)
+        const script = Object.entries(scripts).find(([prompt]) => body.includes(prompt))?.[1] ?? []
+        // A finished step shows its ID twice: in the call and in its result.
+        const done = (body.match(/step-\d+/g) ?? []).length / 2
+        const next = script[done]
+        if (!next) return TestLLM.text("Done", "done")
+        return TestLLM.toolCall(`step-${done}`, next[0], next[1])
+      })
+      const handler = yield* ServerFetch.make(
+        {
+          app: { version: "test" },
+          database: { path: path.join(dir, "opencode.db") },
+          config: {
+            directory: path.join(dir, "global"),
+            project: true,
+            claude: false,
+            content: JSON.stringify({ ...provider, permissions: [{ action: "a2a", resource: "*", effect: "allow" }] }),
+          },
+          models: { fetch: false },
+          fs: { filewatcher: false },
+          fetch: Object.assign(
+            (input: string | URL | Request, init?: RequestInit) => remote(new Request(input, init)),
+            { preconnect: fetch.preconnect },
+          ),
+        },
+        { overrides: [aiClient.replace(TestAI.layer(llm))] },
+      )
+      const api = OpenCode.make({
+        baseUrl: base,
+        fetch: Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
+          preconnect: fetch.preconnect,
+        }),
+      })
+      const run = async (text: string) => {
+        const session = await api.session.create({ location: { directory: project } })
+        await api.session.prompt({ sessionID: session.id, text })
+        await api.experimental.session.wait({ sessionID: session.id })
+      }
+      const answered = llm.requests().pipe(Effect.map((requests) => JSON.stringify(requests.at(-1)?.messages)))
+      yield* Effect.promise(async () => {
+        const deadline = Date.now() + 5_000
+        while (
+          !(await api.model.list({ location: { directory: project } })).data.some((m) => m.id === "fictional-chat")
+        ) {
+          if (Date.now() > deadline) throw new Error("model never loaded")
+          await Bun.sleep(20)
+        }
+      })
+
+      yield* Effect.promise(() => run("Ask after a drop"))
+      const dropped = yield* answered
+      expect(dropped).toContain("Recovered answer")
+      expect(dropped).toMatch(/fake \(completed; contextId: c-1, taskId: t-drop\)/)
+      expect(seen.map((item) => item.method)).toEqual(["SendStreamingMessage", "SubscribeToTask", "GetTask"])
+      // Text first, then whatever else the card produces, since files are saved.
+      expect(seen[0]?.params.configuration).toMatchObject({
+        acceptedOutputModes: ["text/plain", "text/markdown", "application/json", "image/png"],
+      })
+
+      seen.length = 0
+      yield* Effect.promise(() => run("Hang"))
+      const hung = yield* answered
+      expect(hung).toContain("did not finish in time; its task t-hang was cancelled")
+      expect(seen.map((item) => [item.method, item.params.id])).toEqual([
+        ["SendStreamingMessage", undefined],
+        ["CancelTask", "t-hang"],
+      ])
+
+      // A long job: started without waiting, then listed, waited for and cancelled with a2a_task.
+      seen.length = 0
+      yield* Effect.promise(() => run("Long job"))
+      const long = yield* answered
+      expect(seen.map((item) => item.method)).toEqual([
+        "SendMessage",
+        "ListTasks",
+        "SubscribeToTask",
+        "GetTask",
+        "CancelTask",
+      ])
+      expect(seen[0]?.params.configuration).toMatchObject({ returnImmediately: true })
+      expect(seen[1]?.params).toMatchObject({ pageSize: 20 })
+      expect(long).toMatch(/fake \(working; contextId: c-1, taskId: t-long\)/)
+      expect(long).toContain("- t-long (working; contextId: c-1)")
+      expect(long).toContain("Recovered answer")
+      expect(long).toMatch(/fake \(canceled; contextId: c-1, taskId: t-long\)/)
     }),
   20_000,
 )
