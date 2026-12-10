@@ -212,6 +212,40 @@ export function proposeAuth(
   }
 }
 
+/**
+ * What the user approves besides the auth type: every value the card chose, so nothing it put in the config is
+ * hidden. Shown by `a2a_add`'s prompt and `opencode a2a add`.
+ */
+export function authDetails(auth: Auth) {
+  if (auth.type === "oauth2")
+    return [`Token URL: ${auth.tokenUrl}`, ...(auth.scopes?.length ? [`Scopes: ${auth.scopes.join(" ")}`] : [])]
+  if (auth.type === "oidc")
+    return [`Issuer: ${auth.issuer}`, ...(auth.scopes?.length ? [`Scopes: ${auth.scopes.join(" ")}`] : [])]
+  if (auth.type === "apiKey") return [`Header: ${auth.header}`]
+  return []
+}
+
+// Card text written into the config would have its {env:…} and {file:…} references expanded when the config is read,
+// so only values that can't hold one are proposed: RFC 6749 scope tokens and RFC 7230 header names without braces,
+// and https URLs (or http to loopback) with no query or fragment.
+const SCOPE = /^[\x21\x23-\x5B\x5D-\x7A\x7C\x7E]+$/
+const HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+
+function plainScopes(scopes: readonly string[]) {
+  return scopes.every((scope) => SCOPE.test(scope)) ? scopes : undefined
+}
+
+function plainURL(url: string) {
+  if (/[{}]/.test(url)) return undefined
+  const parsed = URL.parse(url)
+  if (!parsed || parsed.search !== "" || parsed.hash !== "" || parsed.username !== "" || parsed.password !== "")
+    return undefined
+  if (parsed.protocol === "https:") return url
+  const host = parsed.hostname.replace(/^\[|\]$/g, "")
+  const loopback = host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+  return parsed.protocol === "http:" && loopback ? url : undefined
+}
+
 function authFor(prefix: string, scheme: typeof Scheme.Type, scopes: readonly string[]): Auth | undefined {
   const discovery =
     "openIdConnectSecurityScheme" in scheme
@@ -222,10 +256,12 @@ function authFor(prefix: string, scheme: typeof Scheme.Type, scopes: readonly st
   // The issuer is written into the config, where the user approves it; later cards can't move it.
   if (discovery !== undefined) {
     if (!discovery.endsWith(DISCOVERY_PATH)) return undefined
-    const wanted = scopes.filter((scope) => scope !== "openid")
+    const issuer = plainURL(discovery.slice(0, -DISCOVERY_PATH.length))
+    const wanted = plainScopes(scopes.filter((scope) => scope !== "openid"))
+    if (!issuer || !wanted) return undefined
     return {
       type: "oidc",
-      issuer: discovery.slice(0, -DISCOVERY_PATH.length),
+      issuer,
       clientId: `{env:${prefix}_CLIENT_ID}`,
       ...(wanted.length > 0 ? { scopes: wanted } : {}),
     }
@@ -242,7 +278,7 @@ function authFor(prefix: string, scheme: typeof Scheme.Type, scopes: readonly st
         ? { name: scheme.name, location: scheme.in }
         : undefined
   if (key?.location.toLowerCase() === "header")
-    return { type: "apiKey", header: key.name, key: `{env:${prefix}_API_KEY}` }
+    return HEADER.test(key.name) ? { type: "apiKey", header: key.name, key: `{env:${prefix}_API_KEY}` } : undefined
   const flow =
     "oauth2SecurityScheme" in scheme
       ? scheme.oauth2SecurityScheme.flows.clientCredentials
@@ -250,10 +286,12 @@ function authFor(prefix: string, scheme: typeof Scheme.Type, scopes: readonly st
         ? scheme.flows.clientCredentials
         : undefined
   if (!flow) return undefined
-  const flowScopes = Object.keys(flow.scopes ?? {})
+  const tokenUrl = plainURL(flow.tokenUrl)
+  const flowScopes = plainScopes(Object.keys(flow.scopes ?? {}))
+  if (!tokenUrl || !flowScopes) return undefined
   return {
     type: "oauth2",
-    tokenUrl: flow.tokenUrl,
+    tokenUrl,
     clientId: `{env:${prefix}_CLIENT_ID}`,
     clientSecret: `{env:${prefix}_CLIENT_SECRET}`,
     ...(flowScopes.length > 0 ? { scopes: flowScopes } : {}),

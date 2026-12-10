@@ -36,8 +36,10 @@ export default Runtime.handler(
         : { auth: undefined, environment: [], unsupported: [], mutualTls: false }
     process.stdout.write(describe(name, input.url, card) + EOL)
     if (proposal.auth) process.stdout.write(`Auth:     ${proposal.auth.type}${EOL}`)
-    // The issuer is pinned in the config, so the user approves exactly where they will sign in.
-    if (proposal.auth?.type === "oidc") process.stdout.write(`Issuer:   ${proposal.auth.issuer}${EOL}`)
+    // Every value the card put in the auth entry, such as the issuer pinned in the config, so the user approves
+    // exactly where they will sign in.
+    if (proposal.auth)
+      process.stdout.write(ConfigA2A.authDetails(proposal.auth).map((detail) => `  ${detail}${EOL}`).join(""))
     if (!proposal.auth && proposal.unsupported.length > 0)
       process.stdout.write(
         `Warning: the card asks for authentication OpenCode can't set up (${proposal.unsupported.join(", ")}). Add it with --header <Header>=<ENV_VAR>.${EOL}`,

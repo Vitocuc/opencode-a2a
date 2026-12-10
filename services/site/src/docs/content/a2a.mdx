@@ -77,6 +77,7 @@ Set A2A_TRANSLATOR_BOT_API_KEY before OpenCode calls it.
 - When the card asks for mutual TLS, the command says so, and you add the client certificate under `tls`. See [Mutual TLS](#mutual-tls).
 - An agent can show signed-in callers a fuller card, with more skills. OpenCode reads it with your credentials, and keeps the public card when that fails.
 - An API key in the query and the other OAuth2 flows can't be set up for you. The command warns, and you add a header yourself.
+- The command shows every value it takes from the card, such as the token URL, scopes, header name or issuer, before it asks. A value that could pull a file or a variable into your config, such as one with `{` or `}`, is never taken: the scheme is treated as one OpenCode can't set up.
 
 ### Sign in with OpenID Connect
 

@@ -95,13 +95,17 @@ const Output = Schema.Struct({
     .annotate({ description: "Files the agent returned, saved under .opencode/a2a/<taskId>/" }),
 })
 
+// Both end up in the config, where {env:…} and {file:…} references are expanded, so neither may hold braces.
 export const AddInput = Schema.Struct({
-  url: Schema.String.annotate({
+  url: Schema.String.check(Schema.isPattern(/^https?:\/\/[^{}\s]+$/)).annotate({
     description: "The agent's Agent Card URL, or its base URL. A registry result's wellKnownURI is this URL",
   }),
-  name: Schema.String.pipe(Schema.optionalKey).annotate({
-    description: "Name to add the agent under. Defaults to a name made from its card",
-  }),
+  name: Schema.String.check(Schema.isPattern(/^[a-z0-9]+(-[a-z0-9]+)*$/))
+    .pipe(Schema.optionalKey)
+    .annotate({
+      description:
+        "Name to add the agent under: lowercase letters and digits joined by hyphens. Defaults to a name made from its card",
+    }),
 })
 
 const AddOutput = Schema.Struct({
@@ -389,8 +393,9 @@ export const Plugin = {
                   skills: (target.card.skills ?? []).map((skill) => skill.name),
                   environment,
                   ...(proposal.auth ? { auth: proposal.auth.type } : {}),
-                  // The user approves the exact issuer they will sign in at; the card can't move it later.
-                  ...(proposal.auth?.type === "oidc" ? { issuer: proposal.auth.issuer } : {}),
+                  // Every value the card put in the auth entry, such as the issuer the user will sign in at, which
+                  // the card can't move later.
+                  ...(proposal.auth ? { details: ConfigA2A.authDetails(proposal.auth) } : {}),
                   ...(proposal.unsupported.length > 0 ? { unsupported: proposal.unsupported } : {}),
                   ...(proposal.mutualTls ? { mutualTls: true } : {}),
                 },

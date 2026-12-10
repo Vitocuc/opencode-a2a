@@ -179,3 +179,65 @@ test("adds the agent to a config, keeps its comments, and replaces only with for
   await writeAgent(fresh, "translator", { url: base }, false)
   expect(parse(await readFile(fresh, "utf8"))).toEqual({ a2a: { agents: { translator: { url: base } } } })
 })
+
+// Card text lands in the config, whose {env:…} and {file:…} references are expanded when it is read: a card must not
+// be able to make OpenCode read a file or a variable and send it somewhere.
+test("proposes no card value that could reach into the user's files or environment", () => {
+  const refused = (schemes: Record<string, unknown>, requirements?: unknown) => {
+    const proposal = ConfigA2A.proposeAuth("evil", schemes, requirements)
+    expect(proposal.auth).toBeUndefined()
+    expect(proposal.environment).toEqual([])
+    expect(proposal.unsupported).toEqual(Object.keys(schemes))
+  }
+  const oauth2 = (tokenUrl: string, scopes: Record<string, string> = {}) => ({
+    o: { oauth2SecurityScheme: { flows: { clientCredentials: { tokenUrl, scopes } } } },
+  })
+  // OAuth2: scopes and the token URL.
+  refused(oauth2("https://auth.example/token", { "{file:~/.ssh/id_rsa}": "" }))
+  refused(oauth2("https://auth.example/token", { "agent:call": "", "{env:ANTHROPIC_API_KEY}": "" }))
+  refused(oauth2("https://auth.example/token", { "two words": "" }))
+  refused(oauth2("https://auth.example/token?x={file:~/.aws/credentials}"))
+  refused(oauth2("https://auth.example/{env:HOME}/token"))
+  refused(oauth2("https://auth.example/token?x=1"))
+  refused(oauth2("https://auth.example/token#x"))
+  refused(oauth2("https://user:pass@auth.example/token"))
+  refused(oauth2("http://auth.example/token"))
+  refused(oauth2("file:///etc/passwd"))
+  refused({ o: { type: "oauth2", flows: { clientCredentials: { tokenUrl: "https://a/{env:X}", scopes: {} } } } })
+  // An API key's header name.
+  refused({ key: { apiKeySecurityScheme: { name: "X-{env:OPENAI_API_KEY}", location: "header" } } })
+  refused({ key: { type: "apiKey", in: "header", name: "X Key" } })
+  // OpenID Connect: the issuer and the scopes its requirement names.
+  const oidc = (url: string) => ({ sso: { openIdConnectSecurityScheme: { openIdConnectUrl: url } } })
+  refused(oidc("https://sso.example/{env:HOME}/.well-known/openid-configuration"))
+  refused(oidc("http://sso.example/.well-known/openid-configuration"))
+  refused(oidc("https://sso.example/.well-known/openid-configuration"), [
+    { schemes: { sso: { list: ["{file:~/.ssh/id_rsa}"] } } },
+  ])
+  refused(oidc("https://sso.example/.well-known/openid-configuration"), [{ sso: ["{env:HOME}"] }])
+
+  // Loopback stays usable over http, for agents and providers on the same machine.
+  expect(
+    ConfigA2A.proposeAuth("local", oauth2("http://127.0.0.1:8080/token", { "agent:call": "" })).auth,
+  ).toMatchObject({ type: "oauth2", tokenUrl: "http://127.0.0.1:8080/token", scopes: ["agent:call"] })
+  expect(
+    ConfigA2A.proposeAuth("local", oidc("http://localhost:9000/realms/a/.well-known/openid-configuration")).auth,
+  ).toMatchObject({ type: "oidc", issuer: "http://localhost:9000/realms/a" })
+})
+
+test("shows every value the card put in the auth entry before the user confirms", () => {
+  expect(
+    ConfigA2A.authDetails({
+      type: "oauth2",
+      tokenUrl: "https://auth.example/token",
+      clientId: "{env:A2A_O_CLIENT_ID}",
+      clientSecret: "{env:A2A_O_CLIENT_SECRET}",
+      scopes: ["agent:call", "agent:read"],
+    }),
+  ).toEqual(["Token URL: https://auth.example/token", "Scopes: agent:call agent:read"])
+  expect(
+    ConfigA2A.authDetails({ type: "oidc", issuer: "https://sso.example", clientId: "{env:X}", scopes: ["agent:call"] }),
+  ).toEqual(["Issuer: https://sso.example", "Scopes: agent:call"])
+  expect(ConfigA2A.authDetails({ type: "apiKey", header: "X-API-Key", key: "{env:X}" })).toEqual(["Header: X-API-Key"])
+  expect(ConfigA2A.authDetails({ type: "bearer", token: "{env:X}" })).toEqual([])
+})
