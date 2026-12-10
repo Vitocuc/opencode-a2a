@@ -98,7 +98,8 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
 ): Effect.fn.Return<Target, RequestError> {
   const fetch = yield* FetchHttpClient.Fetch
   // One fetch for the card and the calls, so an OAuth2 token is shared between them.
-  const fetchImpl = yield* agentFetch(fetch, remote)
+  const access = yield* agentAccess(fetch, remote)
+  const fetchImpl = access.fetch
   const resolver = new DefaultAgentCardResolver({ fetchImpl, legacyCompat })
   const resolved = yield* Effect.tryPromise({
     // A URL with a path is the card itself; a bare host gets the well-known path.
@@ -120,7 +121,7 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
           }),
       ),
     )
-  const target = yield* connectWith(fetchImpl, remote, card)
+  const target = yield* connectWith(access, remote, card)
   if (!card.capabilities?.extendedAgentCard) return target
   // The extended card may need credentials the user hasn't set yet; the public card still works without them.
   const extended = yield* call(target, (signal) => target.client.getAgentCard(options(target, signal))).pipe(
@@ -137,18 +138,27 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
 export const connect: (remote: Remote, card: Card) => Effect.Effect<Target, RequestError> = Effect.fn(
   "A2AClient.connect",
 )(function* (remote, card) {
-  return yield* connectWith(yield* agentFetch(yield* FetchHttpClient.Fetch, remote), remote, card)
+  return yield* connectWith(yield* agentAccess(yield* FetchHttpClient.Fetch, remote), remote, card)
 })
 
-function connectWith(fetchImpl: typeof globalThis.fetch, remote: Remote, card: Card) {
+function connectWith(access: Access, remote: Remote, card: Card) {
   return Effect.gen(function* () {
-    const factory = new ClientFactory({
-      transports: [
-        new JsonRpcTransportFactory({ fetchImpl, legacyCompat }),
-        new RestTransportFactory({ fetchImpl, legacyCompat }),
-      ],
-      preferredTransports: ["JSONRPC"],
-    })
+    const fetchImpl = access.fetch
+    // gRPC needs Node-only modules, so they load only for an agent that offers nothing else.
+    const bindings = card.supportedInterfaces.map((item) => item.protocolBinding.toUpperCase())
+    const grpc = bindings.includes("GRPC") && !bindings.some((binding) => binding === "JSONRPC" || binding === "HTTP+JSON")
+    const transports = [
+      new JsonRpcTransportFactory({ fetchImpl, legacyCompat }),
+      new RestTransportFactory({ fetchImpl, legacyCompat }),
+    ]
+    if (grpc) {
+      const { A2AGrpc } = yield* Effect.tryPromise({
+        try: () => import("./grpc.js"),
+        catch: (error) => toError(card.name, error),
+      })
+      transports.push(A2AGrpc.transport({ policy: access.policy, headers: access.headers }))
+    }
+    const factory = new ClientFactory({ transports, preferredTransports: ["JSONRPC"] })
     const client = yield* Effect.tryPromise({
       try: () => factory.createFromAgentCard(card),
       catch: (error) => toError(card.name, error),
@@ -319,19 +329,27 @@ function decodeTask(target: Target, json: unknown) {
   )
 }
 
+interface Access {
+  readonly fetch: typeof globalThis.fetch
+  readonly policy: A2AGuard.Policy
+  /** The configured headers and credentials, for a binding that doesn't go through `fetch`. */
+  readonly headers: () => Promise<Record<string, string>>
+}
+
 /**
  * OpenCode's fetch with the agent's configured headers and credentials, which the SDK's call interceptors would not
  * add to the card request, and the response size cap. Headers the SDK sets, such as `A2A-Version`, win over
  * configured ones. Everything the user configured stays within the agent's origins, whatever the card says.
  */
-function agentFetch(fetch: typeof globalThis.fetch, remote: Remote) {
+function agentAccess(fetch: typeof globalThis.fetch, remote: Remote) {
   return Effect.tryPromise({
     try: () => A2AGuard.loadTls(remote.tls),
     catch: (error) => toError(remote.url, error),
   }).pipe(
-    Effect.map((tls) => {
+    Effect.map((tls): Access => {
       const plain = limited(fetch)
-      const guarded = A2AGuard.fetch(plain, A2AGuard.policy(remote, tls))
+      const policy = A2AGuard.policy(remote, tls)
+      const guarded = A2AGuard.fetch(plain, policy)
       const configured = Object.assign(
         (input: string | URL | Request, init?: RequestInit) => {
           const headers = new Headers(remote.headers)
@@ -340,8 +358,12 @@ function agentFetch(fetch: typeof globalThis.fetch, remote: Remote) {
         },
         { preconnect: fetch.preconnect },
       )
-      if (!remote.auth) return configured
-      return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, remote.signIn, plain))
+      const auth = remote.auth ? authentication(remote.auth, remote.signIn, plain) : undefined
+      return {
+        policy,
+        fetch: auth ? createAuthenticatingFetchWithRetry(configured, auth) : configured,
+        headers: async () => ({ ...remote.headers, ...(auth ? await auth.headers() : {}) }),
+      }
     }),
   )
 }

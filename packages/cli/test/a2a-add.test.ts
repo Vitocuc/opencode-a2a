@@ -22,7 +22,9 @@ const server = Bun.serve({
     if (url.pathname === "/exact/card.json") return Response.json({ ...card, securitySchemes: undefined })
     if (url.pathname === "/not-a-card.json") return Response.json({ hello: "world" })
     if (url.pathname === "/grpc-only.json")
-      return Response.json({ name: "gRPC", supportedInterfaces: [{ url: "grpc://x", protocolBinding: "GRPC" }] })
+      return Response.json({ name: "gRPC", supportedInterfaces: [{ url: "grpcs://x:443", protocolBinding: "GRPC" }] })
+    if (url.pathname === "/websocket-only.json")
+      return Response.json({ name: "WS", supportedInterfaces: [{ url: "wss://x", protocolBinding: "WEBSOCKET" }] })
     return new Response("not found", { status: 404 })
   },
 })
@@ -39,7 +41,13 @@ test("reads the card from a base URL or an exact card URL", async () => {
 test("refuses what isn't a usable Agent Card", async () => {
   await expect(readCard(`${base}/missing.json`)).rejects.toThrow("HTTP 404")
   await expect(readCard(`${base}/not-a-card.json`)).rejects.toThrow("is not an A2A Agent Card")
-  await expect(readCard(`${base}/grpc-only.json`)).rejects.toThrow("offers no JSON-RPC or HTTP+JSON interface")
+  await expect(readCard(`${base}/websocket-only.json`)).rejects.toThrow(
+    "offers no JSON-RPC, HTTP+JSON or gRPC interface",
+  )
+})
+
+test("accepts an agent that only speaks gRPC", async () => {
+  expect((await readCard(`${base}/grpc-only.json`)).endpoint).toBe("grpcs://x:443")
 })
 
 test("proposes credentials for the first security scheme it supports, as environment references", () => {
@@ -65,7 +73,7 @@ test("proposes credentials for the first security scheme it supports, as environ
   // OpenID Connect pins the issuer, and asks for the scopes the card requires of that scheme, in either version.
   const oidc = {
     auth: {
-      type: "oidc",
+      type: "oidc" as const,
       issuer: "https://sso.example/realms/a",
       clientId: "{env:A2A_S_CLIENT_ID}",
       scopes: ["agent:call"],

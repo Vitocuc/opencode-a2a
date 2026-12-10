@@ -89,13 +89,14 @@ export async function readCard(url: string, fetcher: typeof fetch = fetch) {
   const json: unknown = await response.json().catch(() => undefined)
   const card = Schema.decodeUnknownOption(A2A.RemoteCard)(json)
   if (Option.isNone(card)) throw new Error(`${cardURL(url)} is not an A2A Agent Card`)
-  // The a2a tool prefers JSON-RPC and also speaks HTTP+JSON.
+  // The a2a tool prefers JSON-RPC, then HTTP+JSON, and uses gRPC only when the card offers nothing else.
   const interfaces = card.value.supportedInterfaces ?? []
   const endpoint =
     interfaces.find((item) => item.protocolBinding.toUpperCase() === "JSONRPC")?.url ??
     interfaces.find((item) => item.protocolBinding.toUpperCase() === "HTTP+JSON")?.url ??
-    card.value.url
-  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC or HTTP+JSON interface`)
+    card.value.url ??
+    interfaces.find((item) => item.protocolBinding.toUpperCase() === "GRPC")?.url
+  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC, HTTP+JSON or gRPC interface`)
   return { card: card.value, endpoint, security: Object.keys(card.value.securitySchemes ?? {}) }
 }
 
