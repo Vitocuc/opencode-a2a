@@ -13,6 +13,7 @@ import { hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/
 import { hasMcpClientTicketURL } from "@opencode/protocol/groups/mcp"
 import { isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
+import { isA2APushRequest } from "@opencode/protocol/groups/a2a"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
 import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -231,6 +232,8 @@ function dispatch(
           !hasPersistentPtyConnectTicketURL(url) &&
           !hasMcpClientTicketURL(url) &&
           !hasBrowserTunnelUpgrade(request) &&
+          // A push's handler checks the webhook's own token.
+          !isA2APushRequest(request.method, url) &&
           // With machines off the link's path is an unknown route, and gets this 401 like one.
           !(isMachineLinkUpgrade(request) && (yield* machines)))) &&
       !(yield* authorizedRequest(request, auth))

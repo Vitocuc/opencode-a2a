@@ -14,6 +14,7 @@ import { Model } from "../model.js"
 import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { Config } from "../config.js"
+import { A2APush } from "../a2a/push.js"
 import { Credential } from "../credential.js"
 import { aiClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
@@ -128,6 +129,7 @@ import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
 
 const nodes = [
+  A2APush.node,
   Agent.node,
   // Activation clears the ambient context, so built-ins see the configured build channel only through this.
   App.node,

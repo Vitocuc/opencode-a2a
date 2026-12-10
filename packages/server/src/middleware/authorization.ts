@@ -8,6 +8,7 @@ import { MCP_CLIENT_PATH } from "@opencode/protocol/groups/mcp"
 import { BROWSER_TUNNEL_PATH, hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/browser-tunnel"
 import { isWebSocketUpgrade, MACHINE_LINK_PATH } from "@opencode/protocol/groups/machine"
 import { PAIRING_CONNECT_PATH } from "@opencode/protocol/groups/server"
+import { A2A_PUSH_PATH } from "@opencode/protocol/groups/a2a"
 import { Effect, Layer, Redacted } from "effect"
 import { Base64 } from "effect/encoding"
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -103,6 +104,9 @@ export const authorizationLayer = Layer.effect(
         // Browser stream tunnel upgrades authenticate with a short-lived, single-use attachment-bound ticket
         // in the x-opencode-browser-ticket header, consumed atomically by the handler.
         if (route.route.path === BROWSER_TUNNEL_PATH && hasBrowserTunnelUpgrade(request)) return yield* effect
+        // Remote A2A agents push to a webhook with its own random token, which the handler checks in constant time
+        // before reading the body. The token wakes a wait for one task and grants nothing else.
+        if (route.route.path === A2A_PUSH_PATH) return yield* effect
         if (yield* authorizedRequest(request, config)) return yield* effect
         if (challengeRequest(request))
           yield* HttpEffect.appendPreResponseHandler((_request, response) =>

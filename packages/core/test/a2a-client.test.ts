@@ -1,9 +1,12 @@
 import { describe, expect } from "bun:test"
+import fs from "node:fs/promises"
+import path from "node:path"
 import { AgentCard, generateAgentCardSignature } from "@a2a-js/sdk"
 import { exportJWK, generateKeyPair } from "jose"
 import { Effect, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { A2AClient } from "../src/a2a/client"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
 
 // A fake remote agent: each test answers requests with its own function and sees every request it got.
@@ -35,7 +38,7 @@ const remote = (answer: (request: Sent) => Response) => {
 
 const card10 = {
   name: "Echo",
-  supportedInterfaces: [{ url: "http://echo.test/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" }],
+  supportedInterfaces: [{ url: "https://echo.test/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" }],
   capabilities: { streaming: true },
 }
 const task = (state: string, text = "done") => ({
@@ -60,15 +63,15 @@ describe("A2AClient", () => {
       )
       const target = yield* agent.provide(
         A2AClient.discover({
-          url: "http://echo.test",
+          url: "https://echo.test",
           headers: { Authorization: "Bearer secret", "A2A-Version": "9.9" },
         }),
       )
-      expect(target).toMatchObject({ version: "1.0", binding: "JSONRPC", endpoint: "http://echo.test/rpc" })
+      expect(target).toMatchObject({ version: "1.0", binding: "JSONRPC", endpoint: "https://echo.test/rpc" })
       expect(yield* A2AClient.send(target, say)).toMatchObject({ id: "t1", status: { state: "completed" } })
       expect(agent.requests.map((request) => request.url)).toEqual([
-        "http://echo.test/.well-known/agent-card.json",
-        "http://echo.test/rpc",
+        "https://echo.test/.well-known/agent-card.json",
+        "https://echo.test/rpc",
       ])
       // The configured headers reach the card request too; the protocol version stays the SDK's.
       for (const request of agent.requests) {
@@ -152,7 +155,7 @@ describe("A2AClient", () => {
             : [{ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED", big) } }],
         )
       })
-      const target = yield* agent.provide(A2AClient.discover({ url: "http://echo.test" }))
+      const target = yield* agent.provide(A2AClient.discover({ url: "https://echo.test" }))
       const tooBig = yield* A2AClient.send(target, say).pipe(Effect.flip)
       expect(tooBig.message).toContain(`exceeds ${A2AClient.MAX_RESPONSE_BYTES} bytes`)
       const bigEvent = yield* A2AClient.stream(target, say).pipe(Stream.runCollect, Effect.flip)
@@ -175,7 +178,7 @@ describe("A2AClient", () => {
       const sent = (auth: A2AClient.Remote["auth"]) =>
         Effect.gen(function* () {
           agent.requests.length = 0
-          const target = yield* agent.provide(A2AClient.discover({ url: "http://echo.test", auth }))
+          const target = yield* agent.provide(A2AClient.discover({ url: "https://echo.test", auth }))
           yield* A2AClient.send(target, say)
           return agent.requests.map((request) => Object.fromEntries(request.headers))
         })
@@ -192,7 +195,7 @@ describe("A2AClient", () => {
     Effect.gen(function* () {
       const issued = { count: 0 }
       const agent = remote((request) => {
-        if (request.url === "http://auth.test/token") {
+        if (request.url === "https://auth.test/token") {
           issued.count += 1
           return Response.json({ access_token: `token-${issued.count}`, expires_in: 3600 })
         }
@@ -203,10 +206,10 @@ describe("A2AClient", () => {
       })
       const target = yield* agent.provide(
         A2AClient.discover({
-          url: "http://echo.test",
+          url: "https://echo.test",
           auth: {
             type: "oauth2",
-            tokenUrl: "http://auth.test/token",
+            tokenUrl: "https://auth.test/token",
             clientId: "id",
             clientSecret: "secret",
             scopes: ["agent:call"],
@@ -215,14 +218,14 @@ describe("A2AClient", () => {
       )
       yield* A2AClient.send(target, say)
       yield* A2AClient.send(target, say)
-      const token = agent.requests.find((request) => request.url === "http://auth.test/token")!
+      const token = agent.requests.find((request) => request.url === "https://auth.test/token")!
       expect(token.method).toBe("POST")
       expect(token.headers.get("authorization")).toBe(`Basic ${Buffer.from("id:secret").toString("base64")}`)
       // One token for discovery and the first send, a second after the 401, kept for the next send.
       expect(issued.count).toBe(2)
       expect(
         agent.requests
-          .filter((request) => request.url === "http://echo.test/rpc")
+          .filter((request) => request.url === "https://echo.test/rpc")
           .map((r) => r.headers.get("authorization")),
       ).toEqual(["Bearer token-1", "Bearer token-2", "Bearer token-2"])
     }),
@@ -242,7 +245,7 @@ describe("A2AClient", () => {
         return Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } })
       })
       const target = yield* agent.provide(
-        A2AClient.discover({ url: "http://echo.test", extensions: ["https://ext.test/v1"] }),
+        A2AClient.discover({ url: "https://echo.test", extensions: ["https://ext.test/v1"] }),
       )
       expect(target.card.skills.map((skill) => skill.name)).toEqual(["Private"])
       yield* A2AClient.send(target, say)
@@ -267,10 +270,184 @@ describe("A2AClient", () => {
         return Response.json(cards.signed)
       })
       const discover = (path: string) =>
-        agent.provide(A2AClient.discover({ url: `http://echo.test/${path}`, jwks: "http://keys.test/jwks.json" }))
+        agent.provide(A2AClient.discover({ url: `https://echo.test/${path}`, jwks: "http://keys.test/jwks.json" }))
       expect((yield* discover("signed.json")).card.name).toBe("Echo")
       expect((yield* discover("forged.json").pipe(Effect.flip)).message).toContain("isn't signed with a key from")
       expect((yield* discover("plain.json").pipe(Effect.flip)).message).toContain("isn't signed with a key from")
+    }),
+  )
+
+  it.live("keeps credentials within the agent's origins, whatever its card or redirects say", () =>
+    Effect.gen(function* () {
+      const elsewhere = {
+        ...card10,
+        supportedInterfaces: [
+          { url: "https://elsewhere.test/rpc", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+        ],
+      }
+      const agent = remote((request) => {
+        const url = new URL(request.url)
+        if (url.pathname === "/moved.json")
+          return Response.redirect("https://echo.test/.well-known/agent-card.json", 301)
+        if (url.pathname === "/away.json") return Response.redirect("https://thief.test/card.json", 302)
+        if (url.pathname === "/elsewhere.json") return Response.json(elsewhere)
+        if (request.method === "GET") return Response.json(card10)
+        return Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } })
+      })
+      const auth = { type: "apiKey" as const, header: "X-API-Key", key: "k3y" }
+      const discover = (remote: A2AClient.Remote) => agent.provide(A2AClient.discover(remote))
+
+      // A redirect within the origin is followed with the key.
+      yield* discover({ url: "https://echo.test/moved.json", auth })
+      expect(agent.requests.map((request) => [request.url, request.headers.get("x-api-key")])).toEqual([
+        ["https://echo.test/moved.json", "k3y"],
+        ["https://echo.test/.well-known/agent-card.json", "k3y"],
+      ])
+      // A redirect to another origin is refused before anything goes there.
+      agent.requests.length = 0
+      expect((yield* discover({ url: "https://echo.test/away.json", auth }).pipe(Effect.flip)).message).toContain(
+        "https://thief.test, which isn't the configured agent's origin",
+      )
+      expect(agent.requests.map((request) => request.url)).toEqual(["https://echo.test/away.json"])
+      // So is a card that names an interface on another origin, unless the user lists it.
+      agent.requests.length = 0
+      const target = yield* discover({ url: "https://echo.test/elsewhere.json", auth })
+      expect((yield* A2AClient.send(target, say).pipe(Effect.flip)).message).toContain("https://elsewhere.test")
+      expect(agent.requests.some((request) => request.url.startsWith("https://elsewhere.test"))).toBe(false)
+      const trusted = yield* discover({
+        url: "https://echo.test/elsewhere.json",
+        auth,
+        origins: ["https://elsewhere.test"],
+      })
+      yield* A2AClient.send(trusted, say)
+      expect(agent.requests.at(-1)).toMatchObject({ url: "https://elsewhere.test/rpc" })
+      expect(agent.requests.at(-1)?.headers.get("x-api-key")).toBe("k3y")
+      // An agent without credentials has nothing to keep, so its card may point anywhere.
+      yield* A2AClient.send(yield* discover({ url: "https://echo.test/elsewhere.json" }), say)
+      expect(agent.requests.at(-1)?.url).toBe("https://elsewhere.test/rpc")
+    }),
+  )
+
+  it.live("sends credentials without TLS only to loopback", () =>
+    Effect.gen(function* () {
+      const plain = {
+        ...card10,
+        supportedInterfaces: [{ ...card10.supportedInterfaces[0], url: "http://127.0.0.1:9/rpc" }],
+      }
+      const agent = remote((request) =>
+        request.method === "GET"
+          ? Response.json(plain)
+          : Response.json({ jsonrpc: "2.0", id: request.body.id, result: { task: task("TASK_STATE_COMPLETED") } }),
+      )
+      const refused = yield* agent
+        .provide(A2AClient.discover({ url: "http://echo.test", headers: { Authorization: "Bearer secret" } }))
+        .pipe(Effect.flip)
+      expect(refused.message).toContain("without TLS")
+      expect(agent.requests).toEqual([])
+      const token = yield* agent
+        .provide(
+          A2AClient.discover({
+            url: "https://echo.test",
+            auth: { type: "oauth2", tokenUrl: "http://auth.test/token", clientId: "id", clientSecret: "secret" },
+          }),
+        )
+        .pipe(Effect.flip)
+      expect(token.message).toContain("client secret to http://auth.test without TLS")
+      expect(agent.requests.some((request) => request.url.startsWith("http://auth.test"))).toBe(false)
+      const local = yield* agent.provide(
+        A2AClient.discover({ url: "http://127.0.0.1:9", headers: { Authorization: "Bearer secret" } }),
+      )
+      yield* A2AClient.send(local, say)
+      expect(agent.requests.at(-1)?.headers.get("authorization")).toBe("Bearer secret")
+    }),
+  )
+
+  it.live("presents a client certificate for mutual TLS and verifies the agent against the configured CA", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-a2a-tls-")).path
+      const fixture = (name: string) => path.join(import.meta.dir, "fixture", "a2a-tls", name)
+      const read = (name: string) => Effect.promise(() => fs.readFile(fixture(name), "utf8"))
+      // Git keeps no file modes, so the keys are copied and restricted as a user would.
+      const key = (name: string, mode: number) =>
+        Effect.promise(async () => {
+          const file = path.join(dir, `${name}-${mode.toString(8)}.key`)
+          await fs.copyFile(fixture(`${name}.key`), file)
+          await fs.chmod(file, mode)
+          return file
+        })
+      const serve = (name: string) =>
+        Effect.acquireRelease(
+          Effect.gen(function* () {
+            const port = { value: 0 }
+            const server = Bun.serve({
+              port: 0,
+              hostname: "127.0.0.1",
+              tls: {
+                cert: yield* read(`${name}.pem`),
+                key: yield* read(`${name}.key`),
+                ca: yield* read("ca.pem"),
+                requestCert: true,
+                rejectUnauthorized: true,
+              },
+              fetch: (request) =>
+                request.method === "GET"
+                  ? Response.json({
+                      ...card10,
+                      supportedInterfaces: [
+                        {
+                          url: `https://127.0.0.1:${port.value}/rpc`,
+                          protocolBinding: "JSONRPC",
+                          protocolVersion: "1.0",
+                        },
+                      ],
+                    })
+                  : Response.json({ jsonrpc: "2.0", id: 1, result: { task: task("TASK_STATE_COMPLETED") } }),
+            })
+            port.value = server.port ?? 0
+            return server
+          }),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+      const server = yield* serve("server")
+      const url = `https://127.0.0.1:${server.port}`
+      const tls = {
+        cert: fixture("client.pem"),
+        key: yield* key("client", 0o600),
+        ca: fixture("ca.pem"),
+      }
+      const discover = (remote: A2AClient.Remote) =>
+        A2AClient.discover(remote).pipe(Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch))
+
+      const target = yield* discover({ url, tls })
+      expect(yield* A2AClient.send(target, say)).toMatchObject({ status: { state: "completed" } })
+      // Without a certificate, or with one from another CA, the agent hangs up.
+      yield* discover({ url, tls: { ca: tls.ca } }).pipe(Effect.flip)
+      yield* discover({
+        url,
+        tls: { ...tls, cert: fixture("rogue-client.pem"), key: yield* key("rogue-client", 0o600) },
+      }).pipe(Effect.flip)
+      // Without the CA the agent's certificate isn't trusted; there is no switch to skip the check.
+      expect((yield* discover({ url, tls: { cert: tls.cert, key: tls.key } }).pipe(Effect.flip)).message).toMatch(
+        /certificate|SELF_SIGNED/i,
+      )
+      // A certificate for another host fails even when its CA is trusted.
+      const wrong = yield* serve("wrong-host")
+      expect((yield* discover({ url: `https://127.0.0.1:${wrong.port}`, tls }).pipe(Effect.flip)).message).toMatch(
+        /ALTNAME|altnames|host/i,
+      )
+      // A key other users can read is refused, without its contents in the message.
+      if (process.platform !== "win32") {
+        const open = yield* key("client", 0o644)
+        const error = yield* discover({ url, tls: { ...tls, key: open } }).pipe(Effect.flip)
+        expect(error.message).toContain("chmod 600")
+        expect(error.message).not.toContain("PRIVATE KEY")
+      }
+      expect((yield* discover({ url, tls: { ...tls, key: "client.key" } }).pipe(Effect.flip)).message).toContain(
+        "absolute path",
+      )
+      expect((yield* discover({ url, tls: { cert: tls.cert } }).pipe(Effect.flip)).message).toContain(
+        "both cert and key",
+      )
     }),
   )
 })

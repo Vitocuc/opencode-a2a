@@ -52,6 +52,30 @@ test("shows the card of an A2A agent the model proposes to add", () => {
   })
 })
 
+test("shows every value an A2A card put in the proposed authentication", () => {
+  expect(
+    permissionPresentation({
+      action: "a2a_add",
+      resources: ["https://agents.internal/sso"],
+      metadata: {
+        name: "sso",
+        url: "https://agents.internal/sso",
+        auth: "oauth2",
+        details: ["Token URL: https://auth.internal/token", "Scopes: agent:call"],
+        environment: ["A2A_SSO_CLIENT_ID", "A2A_SSO_CLIENT_SECRET"],
+      },
+    }).lines,
+  ).toEqual([
+    "Card: https://agents.internal/sso",
+    "Authentication: oauth2",
+    "Token URL: https://auth.internal/token",
+    "Scopes: agent:call",
+    "Set A2A_SSO_CLIENT_ID",
+    "Set A2A_SSO_CLIENT_SECRET",
+    "It will be added to your global config.",
+  ])
+})
+
 test("names the authentication an A2A card asks for that OpenCode can't set up", () => {
   expect(
     permissionPresentation({

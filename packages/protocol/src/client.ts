@@ -106,9 +106,10 @@ export const deprecatedClientPaths = new Set([
   "voice.session",
 ])
 
-// A2A JSON-RPC callers use an A2A client; the generated clients only read the Agent Card.
+// A2A JSON-RPC callers use an A2A client, and only remote agents push; the generated clients only read the Agent Card.
 export const promiseOmitEndpoints = new Set([
   "a2a.rpc",
+  "a2a.push",
   "pty.connect",
   "persistentPty.connect",
   "mcp.client",
@@ -117,6 +118,7 @@ export const promiseOmitEndpoints = new Set([
 ])
 export const effectOmitEndpoints = new Set([
   "a2a.rpc",
+  "a2a.push",
   "fs.read",
   "fs.write",
   "media.get",

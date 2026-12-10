@@ -136,6 +136,9 @@ export function permissionPresentation(
     const environment = Array.isArray(metadata.environment)
       ? metadata.environment.filter((item): item is string => typeof item === "string")
       : []
+    const details = Array.isArray(metadata.details)
+      ? metadata.details.filter((item): item is string => typeof item === "string")
+      : []
     return {
       icon: "+",
       title: `Add A2A agent ${name}`,
@@ -145,6 +148,7 @@ export function permissionPresentation(
         ...(text(metadata.endpoint) ? [`Endpoint: ${text(metadata.endpoint)}`] : []),
         ...(skills.length > 0 ? [`Skills: ${skills.join(", ")}`] : []),
         ...(text(metadata.auth) ? [`Authentication: ${text(metadata.auth)}`] : []),
+        ...details,
         ...environment.map((variable) => `Set ${variable}`),
         ...(Array.isArray(metadata.unsupported) && metadata.unsupported.length > 0 && !text(metadata.auth)
           ? [

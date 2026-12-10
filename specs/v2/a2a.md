@@ -420,7 +420,7 @@ In 1.0, the A2A-specific codes (`-32001` to `-32009`) also carry a `google.rpc.E
 
 ## The client role (C3 and C4)
 
-The client is `@a2a-js/sdk`'s, pinned at 1.3.0, behind a thin Effect wrapper (`packages/core/src/a2a/client.ts`). The SDK speaks 1.0 and, through its compatibility layer (`legacyCompat`), 0.3, over JSON-RPC or HTTP+JSON. Values cross the SDK boundary as 1.0 wire JSON: `A2ACodec` writes requests that the SDK's `fromJSON` reads, and results leave through `toJSON` back into `A2ACodec`'s model. OpenCode never builds the SDK's protobuf shapes by hand.
+The client is `@a2a-js/sdk`'s, pinned at 1.3.0, behind a thin Effect wrapper (`packages/core/src/a2a/client.ts`). The SDK speaks 1.0 and, through its compatibility layer (`legacyCompat`), 0.3, over JSON-RPC or HTTP+JSON, and 1.0 over gRPC. Values cross the SDK boundary as 1.0 wire JSON: `A2ACodec` writes requests that the SDK's `fromJSON` reads, and results leave through `toJSON` back into `A2ACodec`'s model. OpenCode never builds the SDK's protobuf shapes by hand.
 
 ### Config
 
@@ -451,23 +451,36 @@ The client is `@a2a-js/sdk`'s, pinned at 1.3.0, behind a thin Effect wrapper (`p
 | `description` | Shown to the model. The card's own text never is                                       |
 | `enabled`     | `false` hides the agent                                                                |
 | `timeout`     | Seconds to wait for a task to settle, default 600                                      |
+| `tls`         | `cert`, `key`, `passphrase?`, `ca`: PEM files for mutual TLS and a private CA          |
+| `origins`     | Origins besides the `url`'s that may receive the agent's credentials                   |
+
+`a2a.push.url`, beside `a2a.agents`, turns on push notifications: see Push notifications below.
 
 The model gets the `a2a` and `a2a_task` tools only when the flag is on and at least one agent is enabled, and the `a2a_add` tool whenever the flag is on. Each config entry is read on its own, so one broken entry doesn't hide the others. A config change reloads the tools. Cards and clients are kept per remote (URL, headers, auth, extensions and jwks), so changing any of them reads the card again.
 
 #### Authentication
 
-`auth` is one of four shapes. Every secret is a `{env:VAR}` reference, substituted when the config is read.
+`auth` is one of five shapes. Every secret is a `{env:VAR}` reference, substituted when the config is read.
 
-| `type`   | Fields                                            | Sent                                                             |
-| -------- | ------------------------------------------------- | ---------------------------------------------------------------- |
-| `bearer` | `token`                                           | `Authorization: Bearer <token>`                                  |
-| `basic`  | `username`, `password`                            | `Authorization: Basic <base64>`                                  |
-| `apiKey` | `header`, `key`                                   | `<header>: <key>`                                                |
-| `oauth2` | `tokenUrl`, `clientId`, `clientSecret`, `scopes?` | `Authorization: Bearer <token>`, from a client credentials grant |
+| `type`   | Fields                                                                     | Sent                                                             |
+| -------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `bearer` | `token`                                                                    | `Authorization: Bearer <token>`                                  |
+| `basic`  | `username`, `password`                                                     | `Authorization: Basic <base64>`                                  |
+| `apiKey` | `header`, `key`                                                            | `<header>: <key>`                                                |
+| `oauth2` | `tokenUrl`, `clientId`, `clientSecret`, `scopes?`                          | `Authorization: Bearer <token>`, from a client credentials grant |
+| `oidc`   | `issuer`, `clientId`, `clientSecret?`, `flow?`, `scopes?`, `callbackPort?` | `Authorization: Bearer <access token>`                           |
 
-- **OAuth2:** OpenCode posts `grant_type=client_credentials` (and `scope`, when set) to `tokenUrl` with HTTP Basic client authentication. It keeps the token until 30 seconds before `expires_in`, and asks for a new one when the agent answers 401, then retries the request once. The card read and the calls share one token.
+- **OAuth2:** OpenCode posts `grant_type=client_credentials` (and `scope`, when set) to `tokenUrl` with HTTP Basic client authentication. It keeps the token until 30 seconds before `expires_in`, and asks for a new one when the agent answers 401, then retries the request once. The card read and the calls share one token. A `tokenUrl` that is neither https nor loopback is refused, and redirects are not followed.
+- **OpenID Connect** (`packages/core/src/a2a/oidc.ts`):
+  - Discovery reads `<issuer>/.well-known/openid-configuration`, over https or to loopback. Its `issuer` must equal the configured one, apart from a trailing slash, and every endpoint must be https or loopback.
+  - `authorizationCode` (default) is a browser sign-in the user starts from the agent's integration, named `<agent> (A2A)`. It uses a loopback callback on `127.0.0.1` (`callbackPort`, or any free port), PKCE S256, a random `state` compared in constant time, a nonce, and the RFC 9207 `iss` check when the provider sends it. The ID token is verified against the provider's JWKS: asymmetric algorithms only, issuer, audience = `clientId`, `azp`, `iat`, `exp`, `sub`, the nonce, and 60 seconds of clock tolerance.
+  - The tokens live in the credential store, keyed by the agent's URL, issuer and client ID, never in the config. A token due within 30 seconds, or one the agent answered 401 to, is renewed with the refresh token; a refresh at a different issuer than the one stored is refused, and a new ID token is verified like the first. A call before any sign-in fails before the permission prompt, telling the model to ask the user to sign in.
+  - `clientCredentials` needs `clientSecret`, and works like `oauth2` with the discovered token endpoint.
+  - Errors carry the OAuth error code only, never a token or the response body.
+- **Mutual TLS:** `tls.cert` and `tls.key` are presented to the agent's origins only. Paths are absolute or `~/`; the key must be a regular file without group or other permissions, or it is refused. `tls.ca` is added to the system CAs; verification is never turned off.
+- **Origins:** the configured headers, `auth` and the client certificate go only to the `url`'s origin and the listed `origins`. Redirects are followed by hand, at most 5, each hop checked; a 303, or a 301 or 302 after a POST, becomes a GET. A card interface, extended card or redirect to another origin fails with "Refused to send the agent's credentials to <origin>…". Credentials never go over plain HTTP, except to loopback (`localhost`, `127.0.0.0/8`, `::1`).
 - **Order:** the configured `headers` go first, then `auth`, then the SDK's own headers, such as `A2A-Version`, which win.
-- **Not supported:** OpenID Connect, mutual TLS, an API key in a query or cookie, and OAuth2 flows other than client credentials. A configured header still works for those that take one.
+- **Not supported:** an API key in a query or cookie, and OAuth2 flows other than client credentials. A configured header still works for those that take one.
 
 ### The tools
 
@@ -510,10 +523,11 @@ Agents get into `a2a.agents` in the **global** config in three ways. Secrets are
 | `opencode a2a add <url>` | You                                       | Reads the card (C3), shows its name, endpoint, skills and proposed auth, asks, and writes the agent. `--header Authorization=ENV_VAR` writes `Bearer {env:ENV_VAR}` and no `auth`; `--name`, `--force`, `--yes` |
 | The `a2a_add` tool       | The model proposes, you approve or reject | Reads the card (C3), asks permission, writes the agent, and waits for the config to reload so the `a2a` tool lists it in the model's next step                                                                  |
 
-The `a2a_add` tool takes the card URL (`url`) and an optional `name`; the default name is made from the card's name. It fails, writing nothing, when the name is taken, the card can't be read, or the card has neither a JSON-RPC nor an HTTP+JSON interface.
+The `a2a_add` tool takes the card URL (`url`, http or https, without braces or spaces) and an optional `name` (lowercase letters and digits joined by hyphens); the default name is made from the card's name. It fails, writing nothing, when the name is taken, the card can't be read, or the card offers no JSON-RPC, HTTP+JSON or gRPC interface.
 
-- **Permission:** action `a2a_add`, the card URL as the resource, and the agent's name, card name, endpoint, skills, proposed auth type and unsupported schemes as metadata, which the TUI shows. The default agent rules **ask** for it even where everything else is allowed, and it offers no "always": each agent is approved on its own. A config rule can still override it.
+- **Permission:** action `a2a_add`, the card URL as the resource, and the agent's name, card name, endpoint, skills, proposed auth type, every value the card put in the auth (`details`: token URL, scopes, header name, issuer) and unsupported schemes as metadata, which the TUI shows. `opencode a2a add` prints the same details before it asks. The default agent rules **ask** for it even where everything else is allowed, and it offers no "always": each agent is approved on its own. A config rule can still override it.
 - **Authentication:** `ConfigA2A.proposeAuth` reads the card's `securitySchemes`, in the 1.0 or the 0.3 shape, and takes the first one OpenCode supports. It writes an `auth` with references to `A2A_<NAME>_TOKEN`, `A2A_<NAME>_USERNAME` and `_PASSWORD`, `A2A_<NAME>_API_KEY`, or `A2A_<NAME>_CLIENT_ID` and `_CLIENT_SECRET`, where `<NAME>` is the agent name in upper case with other characters as `_`. The tool's result names the variables, and the model is told to ask you to set them. When no scheme is supported, nothing is written for auth, and the result names the schemes.
+- **Card values in the config:** the config expands `{env:…}` and `{file:…}` anywhere in its text, so a value from the card is proposed only if it can't hold such a reference: scopes must be RFC 6749 scope tokens without braces, an API key's header an RFC 7230 token, and a token URL or issuer an https URL (or http to loopback) without credentials, query or fragment. A scheme with any other value counts as unsupported. Otherwise a card could make OpenCode read a file or a variable and send it to a host the card names.
 - **Writing:** through `PATCH /api/experimental/config` with `{ "a2a": { "agents": { "<name>": { … } } } }`. A patch sets only the agents it names and leaves the rest of the file, comments included, as it was.
 - **Card text** comes from a third party. It is shown to you in the permission prompt and never written into the agent's `description`. The `a2a` tool's description shows only the card's skill names, capped and marked as data.
 
@@ -555,7 +569,8 @@ A2A-Version: 1.0
 - **The card URL:** a URL with a path is used as it is. A bare host gets `/.well-known/agent-card.json` added.
 - **Reading it:** the SDK's `DefaultAgentCardResolver` with `legacyCompat`. A 0.3 card without `supportedInterfaces` is translated into the 1.0 shape, then the card goes through `AgentCard.toJSON`/`fromJSON` once so its defaults are filled.
 - **The signature:** with `jwks` set, `verifyAgentCardSignature` checks the card's signatures against the key whose `kid` matches, read from that URL. The key set is fetched without the agent's headers or credentials, and a `jku` in the card is never followed. A card without a valid signature fails with "<card>: the card isn't signed with a key from <jwks>".
-- **The client:** `ClientFactory` with the JSON-RPC and HTTP+JSON transports, both with `legacyCompat`, preferring JSON-RPC. The SDK picks the interface; a card that lists a binding in several versions gets its 1.0 interface. The dialect is 0.3 when the chosen interface's version starts with `0.`, else 1.0. A card with neither binding fails the call.
+- **The client:** `ClientFactory` with the JSON-RPC and HTTP+JSON transports, both with `legacyCompat`, preferring JSON-RPC. The SDK picks the interface; a card that lists a binding in several versions gets its 1.0 interface. The dialect is 0.3 when the chosen interface's version starts with `0.`, else 1.0.
+- **gRPC** (`packages/core/src/a2a/grpc.ts`): only for a card that offers neither JSON-RPC nor HTTP+JSON, and loaded only then. An `https://` or `grpcs://` address, or a bare `host:port`, gets TLS with the system CAs plus `tls.ca`, and the client certificate. `http://` and `grpc://` are refused unless the host is loopback. The configured headers and credentials go as call metadata, only when the host is the `url`'s or one of the `origins`'. Each received message is capped at 4 MB. grpc-js under Bun can't verify TLS against an IP literal, so a TLS gRPC agent needs a host name.
 - **The extended card:** when `capabilities.extendedAgentCard` is set, the client asks for it (`GetExtendedAgentCard`, or `agent/getAuthenticatedExtendedCard` in 0.3) with the configured credentials. It replaces the public card when it comes back; any failure keeps the public card, since the user may not have set the credentials yet.
 
 ### C4: Sending the task
@@ -583,7 +598,7 @@ Every request goes through one `fetch`: OpenCode's own, with the configured head
 - **The request:** one text part, then one file part per file the model passed, with `contextId` and `taskId` only when the model passed them. `acceptedOutputModes` is `text/plain`, `text/markdown` and `application/json`, then the card's `defaultOutputModes`. A 0.3 remote gets `message/stream` or `message/send` (with `blocking: true`) and no `A2A-Version` header; an HTTP+JSON remote gets the matching REST call.
 - **A card that streams:** `SendStreamingMessage`. Each event updates the task: status updates replace the status, and artifact updates add or append to their artifact. The stream ends on a terminal or `input-required` state.
 - **A dropped stream:** once the task ID is known, an error or an early end of the stream doesn't fail the call. OpenCode subscribes again with `SubscribeToTask`, then reads the task with `GetTask` every 2 seconds until it settles. A 0.3 agent doesn't send the task first on resubscribe, so OpenCode never relies on that.
-- **A card that doesn't stream:** a blocking `SendMessage`, then `GetTask` every 2 seconds until the task settles. Polling also covers remote servers that answer before the task ends despite the blocking flag.
+- **A card that doesn't stream:** a blocking `SendMessage`, then `GetTask` every 2 seconds until the task settles, or on each push (see below). Polling also covers remote servers that answer before the task ends despite the blocking flag.
 - **`wait: false`:** a `SendMessage` with `returnImmediately: true` (0.3: `blocking: false`), and the task as it came back, within the agent's `timeout`.
 - **The result:**
   - a message counts as a completed answer;
@@ -597,6 +612,16 @@ Every request goes through one `fetch`: OpenCode's own, with the configured head
 ![Animated sequence: the model calls the a2a tool, which checks config and permission, discovers the remote card once, sends a blocking SendMessage, polls GetTask every 2 seconds, and returns a summary to the model](./a2a/client-role.svg)
 
 The diagram shows the path for a card that doesn't stream.
+
+### Push notifications
+
+With `a2a.push.url` set and a card that sets `capabilities.pushNotifications`, every wait that would read the task every 2 seconds registers a webhook first (`packages/core/src/a2a/push.ts`):
+
+- **Registration:** a random 128-bit ID and 256-bit token, kept in a process-wide table: at most 256 live, each for at most 24 hours. OpenCode calls `CreateTaskPushNotificationConfig` with `url` = `<a2a.push.url>/api/experimental/a2a/push/<id>`, the token, and the ID as the config's ID. When the wait ends the config is deleted on the agent (`DeleteTaskPushNotificationConfig`, 5 seconds at most, failure ignored) and in the table. An agent that refuses the config, or a push address that is neither https nor loopback http, leaves the wait polling every 2 seconds.
+- **The route:** `POST /api/experimental/a2a/push/:id` skips the server password, in the HttpApi middleware and in the process's own gate, and only for that method and path. The token comes as `Authorization: Bearer` or `X-A2A-Notification-Token` and is compared in constant time over SHA-256, before the body is read. An unknown ID and a wrong token both answer 401. Only the a2a tools register webhooks, so with the `a2a` flag off or `a2a.push.url` unset the route answers 401 to everything.
+- **Limits:** a body over 1 MB answers 413, more than 10 pushes a second to one webhook or more than 32 bodies read at once answer 429, a body that names no task answers 400, and so does one naming another task: 1.0 `StreamResponse` (`task.id`, `statusUpdate.taskId`, `artifactUpdate.taskId`, `message.taskId`) or 0.3 task and events (`id` with `kind: "task"`, `taskId`). An accepted push answers 204.
+- **A push is only a wake-up:** the waiter reads the task with `GetTask`, so a push can't forge a result. Pushes while nobody waits collapse into one. A wait still reads the task every 30 seconds in case a push is lost.
+- **`wait: false`:** the task is followed in the background on the same terms, reading it every 5 minutes without pushes, for 24 hours at most. Once it settles, its Session gets a synthetic `<background-result kind="a2a" state="…">` naming the agent and task ID as JSON, but not the answer, which the model reads with `a2a_task`. Without push, nothing follows the task.
 
 ### What the model sees
 
@@ -617,9 +642,8 @@ That is the agent name, the task state, the remote IDs, and the text. The text c
 
 ### Not supported
 
-- The gRPC binding: an agent that offers only gRPC fails the call.
-- Push notifications: OpenCode follows tasks by streaming or polling, never by webhook.
-- OpenID Connect and mutual TLS authentication.
+- gRPC to an agent that offers JSON-RPC or HTTP+JSON too, and gRPC TLS to an IP literal.
+- Push notifications that authenticate with a JWT signed by the agent: OpenCode gives each webhook a token of its own instead.
 
 ## End to end: OpenCode calling OpenCode
 

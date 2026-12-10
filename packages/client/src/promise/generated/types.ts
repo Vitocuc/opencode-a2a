@@ -462,6 +462,19 @@ export type ConfigA2AAuth =
   | { type: "basic"; username: string; password: string }
   | { type: "apiKey"; header: string; key: string }
   | { type: "oauth2"; tokenUrl: string; clientId: string; clientSecret: string; scopes?: Array<string> }
+  | {
+      type: "oidc"
+      issuer: string
+      clientId: string
+      clientSecret?: string
+      flow?: "authorizationCode" | "clientCredentials"
+      scopes?: Array<string>
+      callbackPort?: number
+    }
+
+export type ConfigA2ATls = { cert?: string; key?: string; passphrase?: string; ca?: string }
+
+export type ConfigA2APush = { url: string }
 
 export type ConfigCompactionPercent = string
 
@@ -2802,12 +2815,15 @@ export type ConfigEntry =
               description?: string
               headers?: { [x: string]: string }
               auth?: ConfigA2AAuth
+              tls?: ConfigA2ATls
+              origins?: Array<string>
               extensions?: Array<string>
               jwks?: string
               enabled?: boolean
               timeout?: number
             }
           }
+          push?: ConfigA2APush
         }
         compaction?: {
           auto?: boolean
@@ -5453,6 +5469,22 @@ export type ExperimentalConfigUpdateInput = {
                   readonly clientSecret: string
                   readonly scopes?: ReadonlyArray<string>
                 }
+              | {
+                  readonly type: "oidc"
+                  readonly issuer: string
+                  readonly clientId: string
+                  readonly clientSecret?: string
+                  readonly flow?: "authorizationCode" | "clientCredentials"
+                  readonly scopes?: ReadonlyArray<string>
+                  readonly callbackPort?: number
+                }
+            readonly tls?: {
+              readonly cert?: string
+              readonly key?: string
+              readonly passphrase?: string
+              readonly ca?: string
+            }
+            readonly origins?: ReadonlyArray<string>
             readonly extensions?: ReadonlyArray<string>
             readonly jwks?: string
             readonly enabled?: boolean

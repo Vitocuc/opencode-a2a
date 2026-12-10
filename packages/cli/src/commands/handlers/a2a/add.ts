@@ -28,13 +28,25 @@ export default Runtime.handler(
     // Without --header, credentials for the card's first supported scheme, read from environment variables.
     const proposal =
       Object.keys(headers).length === 0
-        ? ConfigA2A.proposeAuth(name, card.card.securitySchemes ?? {})
-        : { auth: undefined, environment: [], unsupported: [] }
+        ? ConfigA2A.proposeAuth(
+            name,
+            card.card.securitySchemes ?? {},
+            card.card.securityRequirements ?? card.card.security,
+          )
+        : { auth: undefined, environment: [], unsupported: [], mutualTls: false }
     process.stdout.write(describe(name, input.url, card) + EOL)
     if (proposal.auth) process.stdout.write(`Auth:     ${proposal.auth.type}${EOL}`)
+    // Every value the card put in the auth entry, such as the issuer pinned in the config, so the user approves
+    // exactly where they will sign in.
+    if (proposal.auth)
+      process.stdout.write(ConfigA2A.authDetails(proposal.auth).map((detail) => `  ${detail}${EOL}`).join(""))
     if (!proposal.auth && proposal.unsupported.length > 0)
       process.stdout.write(
         `Warning: the card asks for authentication OpenCode can't set up (${proposal.unsupported.join(", ")}). Add it with --header <Header>=<ENV_VAR>.${EOL}`,
+      )
+    if (proposal.mutualTls)
+      process.stdout.write(
+        `The card asks for mutual TLS: set tls.cert and tls.key (absolute paths, the key chmod 600) in the agent's config.${EOL}`,
       )
     if (!input.yes) {
       if (!process.stdin.isTTY) return yield* Effect.fail(new Error("Not a terminal: pass --yes to add the agent"))
@@ -79,13 +91,14 @@ export async function readCard(url: string, fetcher: typeof fetch = fetch) {
   const json: unknown = await response.json().catch(() => undefined)
   const card = Schema.decodeUnknownOption(A2A.RemoteCard)(json)
   if (Option.isNone(card)) throw new Error(`${cardURL(url)} is not an A2A Agent Card`)
-  // The a2a tool prefers JSON-RPC and also speaks HTTP+JSON.
+  // The a2a tool prefers JSON-RPC, then HTTP+JSON, and uses gRPC only when the card offers nothing else.
   const interfaces = card.value.supportedInterfaces ?? []
   const endpoint =
     interfaces.find((item) => item.protocolBinding.toUpperCase() === "JSONRPC")?.url ??
     interfaces.find((item) => item.protocolBinding.toUpperCase() === "HTTP+JSON")?.url ??
-    card.value.url
-  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC or HTTP+JSON interface`)
+    card.value.url ??
+    interfaces.find((item) => item.protocolBinding.toUpperCase() === "GRPC")?.url
+  if (!endpoint) throw new Error(`${card.value.name} offers no JSON-RPC, HTTP+JSON or gRPC interface`)
   return { card: card.value, endpoint, security: Object.keys(card.value.securitySchemes ?? {}) }
 }
 

@@ -8,17 +8,25 @@ import { AgentCard } from "@a2a-js/sdk"
 import { A2A } from "@opencode/schema/a2a"
 import { ConfigA2A } from "@opencode/schema/config/a2a"
 import type { Document, Entry } from "@opencode/schema/config"
-import { Duration, Effect, Fiber, Schedule, Schema, Stream } from "effect"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { Clock, Duration, Effect, Fiber, Schema, Scope, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { FSUtil } from "@opencode/util/fs-util"
+import { Hash } from "@opencode/util/hash"
 import { A2AClient } from "../../a2a/client.js"
 import { A2ACodec } from "../../a2a/codec.js"
+import { A2AGuard } from "../../a2a/guard.js"
+import { A2AOidc } from "../../a2a/oidc.js"
+import { A2APush } from "../../a2a/push.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
+import { Credential } from "../../credential.js"
 import { FileAccess } from "../../file-access.js"
 import { Flag } from "../../flag.js"
+import { Integration } from "../../integration.js"
 import { Location } from "../../location.js"
 import { Permission } from "../../permission.js"
+import { BackgroundResult } from "../../session/background-result.js"
 
 export const name = "a2a"
 export const addName = "a2a_add"
@@ -87,13 +95,17 @@ const Output = Schema.Struct({
     .annotate({ description: "Files the agent returned, saved under .opencode/a2a/<taskId>/" }),
 })
 
+// Both end up in the config, where {env:…} and {file:…} references are expanded, so neither may hold braces.
 export const AddInput = Schema.Struct({
-  url: Schema.String.annotate({
+  url: Schema.String.check(Schema.isPattern(/^https?:\/\/[^{}\s]+$/)).annotate({
     description: "The agent's Agent Card URL, or its base URL. A registry result's wellKnownURI is this URL",
   }),
-  name: Schema.String.pipe(Schema.optionalKey).annotate({
-    description: "Name to add the agent under. Defaults to a name made from its card",
-  }),
+  name: Schema.String.check(Schema.isPattern(/^[a-z0-9]+(-[a-z0-9]+)*$/))
+    .pipe(Schema.optionalKey)
+    .annotate({
+      description:
+        "Name to add the agent under: lowercase letters and digits joined by hyphens. Defaults to a name made from its card",
+    }),
 })
 
 const AddOutput = Schema.Struct({
@@ -118,8 +130,67 @@ export const Plugin = {
     const scope = yield* Effect.scope
     // Tool calls run outside the plugin's context, so they reach agents through the fetch the plugin was built with.
     const fetch = yield* FetchHttpClient.Fetch
+    const credentials = yield* Credential.Service
+    const pushes = yield* A2APush.Service
+    const run = Effect.runPromiseWith(yield* Effect.context())
+    // OpenID sign-ins talk to the user's configured issuer only, with the same response size cap as agents.
+    const oidcFetch = A2AClient.limited(fetch)
+    // A browser sign-in's tokens live in the credential store, under an integration of the agent's own. A token due
+    // soon is renewed first; one the agent refused is renewed once, unless another request already did.
+    const signIn = (agent: ConfigA2A.Agent): A2AClient.SignIn | undefined => {
+      const auth = agent.auth
+      if (auth?.type !== "oidc" || auth.flow === "clientCredentials") return undefined
+      const current = credentials.list(signInID(agent.url, auth)).pipe(Effect.map((rows) => rows.at(-1)))
+      const renew = (stale: (value: Credential.OAuth, now: number) => boolean) =>
+        Effect.gen(function* () {
+          const row = yield* current
+          if (row?.value.type !== "oauth") return undefined
+          if (!stale(row.value, yield* Clock.currentTimeMillis)) return row.value.access
+          const renewed = yield* credentials.refresh(row.id, {
+            stale,
+            refresh: (value) => A2AOidc.refresh(auth, value, oidcFetch),
+          })
+          return renewed?.access
+        })
+      return {
+        token: () =>
+          run(
+            renew((value, now) => value.refresh !== "" && Credential.expiring(value, now, "30 seconds")).pipe(
+              // A failed renewal sends the token as it is, and the agent decides.
+              Effect.catch(() =>
+                current.pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value.access : undefined))),
+              ),
+            ),
+          ),
+        renew: (rejected) =>
+          run(
+            renew((value) => value.refresh !== "" && value.access === rejected).pipe(
+              Effect.orElseSucceed(() => undefined),
+            ),
+          ),
+      }
+    }
     const discover = (remote: A2AClient.Remote) =>
       A2AClient.discover(remote).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch))
+    const discoverAgent = (agent: ConfigA2A.Agent) => discover({ ...remote(agent), signIn: signIn(agent) })
+    // A webhook for one task, when a2a.push is set and the agent's card offers push notifications. The agent may
+    // refuse it, and then whoever waits reads the task now and then instead. Closing the scope deletes it.
+    const push: Push = (target, id) =>
+      Effect.gen(function* () {
+        const base = pushURL(yield* config.entries())
+        if (!base || !target.card.capabilities?.pushNotifications) return undefined
+        const registration = yield* pushes.register(id)
+        const url = new URL(`api/experimental/a2a/push/${registration.id}`, base).href
+        yield* Effect.acquireRelease(
+          A2AClient.watch(target, { taskId: id, id: registration.id, url, token: registration.token }),
+          () =>
+            A2AClient.unwatch(target, { taskId: id, id: registration.id }).pipe(
+              Effect.timeout("5 seconds"),
+              Effect.ignore,
+            ),
+        )
+        return registration.next
+      }).pipe(Effect.orElseSucceed(() => undefined))
     // Cards are read in the background and kept per remote, so the tool can list each agent's skill names; a config
     // change that moves an agent reads its new card. An agent whose card can't be read is listed as unreachable
     // until a call reads it.
@@ -135,7 +206,7 @@ export const Plugin = {
       yield* Effect.forEach(
         missing,
         (agent) =>
-          discover(remote(agent)).pipe(
+          discoverAgent(agent).pipe(
             Effect.timeoutOrElse({
               duration: "15 seconds",
               orElse: () => Effect.fail(new A2AClient.RequestError({ message: `${agent.url} did not answer` })),
@@ -185,6 +256,14 @@ export const Plugin = {
         return yield* new A2AClient.RequestError({
           message: `Unknown A2A agent "${agentName}". Configured: ${[...agents.keys()].join(", ")}`,
         })
+      // A browser sign-in is the user's to start, from OpenCode's integrations.
+      if (agent.auth?.type === "oidc" && agent.auth.flow !== "clientCredentials") {
+        const row = (yield* credentials.list(signInID(agent.url, agent.auth))).at(-1)
+        if (!row)
+          return yield* new A2AClient.RequestError({
+            message: `${agentName} needs the user to sign in first: ask them to connect "${agentName} (A2A)" in OpenCode's integrations`,
+          })
+      }
       yield* permission.assert({
         action: name,
         resources: [agentName],
@@ -193,7 +272,7 @@ export const Plugin = {
         ...Permission.invocation(context),
       })
       const cached = targets.get(remoteKey(agent))
-      const target = cached ?? (yield* discover(remote(agent)))
+      const target = cached ?? (yield* discoverAgent(agent))
       // A card read here for the first time adds the agent's skill names to the description from now on.
       if (!cached) {
         targets.set(remoteKey(agent), target)
@@ -202,6 +281,33 @@ export const Plugin = {
       }
       return { target, timeout: Duration.seconds(agent.timeout ?? DEFAULT_TIMEOUT_SECONDS) }
     })
+    const notifyWhenSettled = (
+      agentName: string,
+      target: A2AClient.Target,
+      id: string,
+      sessionID: Tool.Context["sessionID"],
+    ) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const next = yield* push(target, id)
+          if (!next) return
+          const task = yield* read(target, id, next.pipe(Effect.timeout(BACKGROUND_FALLBACK), Effect.ignore))
+          // Only the state and IDs go in, as data: the answer is the agent's, and the model reads it with a2a_task.
+          // The agent chooses the task ID, so <, > and & are escaped to keep it inside the background-result block.
+          yield* ctx.session
+            .synthetic({
+              sessionID,
+              id: SessionMessage.ID.make(`msg_a2a_${Hash.sha256([agentName, id].join("\u0000")).slice(0, 26)}`),
+              description: `${agentName}'s task is ${task.status.state}`,
+              text: BackgroundResult.render(
+                `kind="a2a" state="${task.status.state}"`,
+                `A task you started with wait: false is ${task.status.state}. Read it with the a2a_task tool: ${JSON.stringify({ agent: agentName, action: "get", taskId: id }).replace(/[<>&]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
+              ),
+              metadata: { source: "a2a", agent: agentName, taskId: id, state: task.status.state },
+            })
+            .pipe(Effect.ignore)
+        }),
+      ).pipe(Effect.timeout(A2APush.TTL), Effect.ignore)
     const answer = Effect.fnUntraced(function* (agentName: string, result: Answer) {
       const viewed = view(agentName, result)
       const saved = yield* save(result)
@@ -212,8 +318,36 @@ export const Plugin = {
     const loaded = yield* ConfigEntryObserver.observe(
       config,
       ctx.event,
-      ctx.tool.reload().pipe(Effect.andThen(Effect.forkIn(readCards, scope)), Effect.asVoid),
+      ctx.tool
+        .reload()
+        .pipe(Effect.andThen(ctx.integration.reload()), Effect.andThen(Effect.forkIn(readCards, scope)), Effect.asVoid),
     )
+
+    // Each agent that signs in through the browser gets an integration, where the user starts the sign-in.
+    yield* ctx.integration.transform((editor) => {
+      if (!flags.current().a2a.enabled) return
+      for (const [agentName, agent] of configured(loaded.entries)) {
+        const auth = agent.auth
+        if (auth?.type !== "oidc" || auth.flow === "clientCredentials") continue
+        const id = signInID(agent.url, auth)
+        if (editor.get(id)) continue
+        editor.update(id, (ref) => {
+          ref.name = `${agentName} (A2A)`
+        })
+        editor.method.update({
+          integrationID: id,
+          method: { id, type: "oauth", label: `Sign in to ${new URL(auth.issuer).host}` },
+          authorize: () =>
+            A2AOidc.authorize({
+              name: agentName,
+              config: auth,
+              methodID: Integration.MethodID.make(id),
+              fetch: oidcFetch,
+            }),
+          refresh: (credential) => A2AOidc.refresh(auth, credential, oidcFetch),
+        })
+      }
+    })
 
     yield* ctx.tool
       .transform((editor) => {
@@ -241,10 +375,11 @@ export const Plugin = {
                 })
               // A card that declares security gets credentials for the first scheme OpenCode supports, read from
               // environment variables the user sets, so no secret is written to the config.
-              const proposal = ConfigA2A.proposeAuth(
-                added,
-                (AgentCard.toJSON(target.card) as { securitySchemes?: Record<string, unknown> }).securitySchemes ?? {},
-              )
+              const json = AgentCard.toJSON(target.card) as {
+                securitySchemes?: Record<string, unknown>
+                securityRequirements?: unknown
+              }
+              const proposal = ConfigA2A.proposeAuth(added, json.securitySchemes ?? {}, json.securityRequirements)
               const environment = proposal.environment
               const agent = new ConfigA2A.Agent({ url: input.url, ...(proposal.auth ? { auth: proposal.auth } : {}) })
               // No `save`: each agent is approved on its own.
@@ -259,7 +394,11 @@ export const Plugin = {
                   skills: (target.card.skills ?? []).map((skill) => skill.name),
                   environment,
                   ...(proposal.auth ? { auth: proposal.auth.type } : {}),
+                  // Every value the card put in the auth entry, such as the issuer the user will sign in at, which
+                  // the card can't move later.
+                  ...(proposal.auth ? { details: ConfigA2A.authDetails(proposal.auth) } : {}),
                   ...(proposal.unsupported.length > 0 ? { unsupported: proposal.unsupported } : {}),
+                  ...(proposal.mutualTls ? { mutualTls: true } : {}),
                 },
                 ...Permission.invocation(context),
               })
@@ -296,6 +435,16 @@ export const Plugin = {
                   `Added the A2A agent "${added}" to the global config. Call it with the a2a tool (agent: "${added}").`,
                   ...(environment.length > 0
                     ? [`It needs authentication: ask the user to set ${environment.join(" and ")} before calling it.`]
+                    : []),
+                  ...(proposal.auth?.type === "oidc"
+                    ? [
+                        `Then the user signs in at ${proposal.auth.issuer} by connecting "${added} (A2A)" in OpenCode's integrations.`,
+                      ]
+                    : []),
+                  ...(proposal.mutualTls
+                    ? [
+                        "Its card asks for mutual TLS: the user has to set tls.cert and tls.key (absolute paths, the key chmod 600) in the agent's config.",
+                      ]
                     : []),
                   ...(!proposal.auth && proposal.unsupported.length > 0
                     ? [
@@ -356,7 +505,11 @@ export const Plugin = {
                         ),
                     }),
                   )
-                : deliver(target, message, reached.timeout)
+                : deliver(target, message, reached.timeout, push)
+              // A task left running is followed in the background when the agent pushes its updates, and the
+              // session is told once it settles.
+              if (input.wait === false && !("parts" in result) && !settled(result))
+                yield* notifyWhenSettled(input.agent, target, result.id, context.sessionID).pipe(Effect.forkIn(scope))
               return yield* answer(input.agent, result)
             }).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error }))),
         })
@@ -406,7 +559,7 @@ export const Plugin = {
               const task = yield* Effect.gen(function* () {
                 if (input.action === "get") return yield* A2AClient.get(target, { id })
                 if (input.action === "cancel") return yield* A2AClient.cancel(target, id)
-                return yield* follow(target, id).pipe(
+                return yield* follow(target, id, push).pipe(
                   // The caller chose not to wait for this task, so running out of time here leaves it running.
                   Effect.timeoutOrElse({
                     duration: reached.timeout,
@@ -429,7 +582,23 @@ export const Plugin = {
 }
 
 function remote(agent: ConfigA2A.Agent): A2AClient.Remote {
-  return { url: agent.url, headers: agent.headers, auth: agent.auth, extensions: agent.extensions, jwks: agent.jwks }
+  return {
+    url: agent.url,
+    headers: agent.headers,
+    auth: agent.auth,
+    tls: agent.tls,
+    origins: agent.origins,
+    extensions: agent.extensions,
+    jwks: agent.jwks,
+  }
+}
+
+/**
+ * The integration that holds an agent's browser sign-in. It changes with the URL, issuer or client, so tokens are
+ * never sent to an agent, or renewed at an issuer, other than the ones they were issued for.
+ */
+function signInID(url: string, auth: A2AOidc.Config) {
+  return Integration.ID.make(`a2a_${Hash.sha256([url, auth.issuer, auth.clientId].join("\u0000")).slice(0, 16)}`)
 }
 
 /** Cards and clients are kept per remote, so a config change to an agent's URL or credentials reads its card again. */
@@ -445,6 +614,22 @@ function configured(entries: readonly Entry[]) {
       .flatMap((entry) => Object.entries(entry.info.a2a?.agents ?? {})),
   )
   return new Map([...merged].filter((entry) => entry[1].enabled !== false))
+}
+
+/**
+ * The base of push webhooks, from the last config document that sets one; none unless it is https, or http to a
+ * loopback address, since the token travels with each push. The route is the server's experimental a2a push route.
+ */
+function pushURL(entries: readonly Entry[]) {
+  const url = entries
+    .filter((entry): entry is Document => entry.type === "document")
+    .flatMap((entry) => (entry.info.a2a?.push ? [entry.info.a2a.push.url] : []))
+    .at(-1)
+  const parsed = url ? URL.parse(url.endsWith("/") ? url : `${url}/`) : null
+  if (!parsed) return undefined
+  if (parsed.protocol === "https:" || (parsed.protocol === "http:" && A2AGuard.isLoopback(parsed.hostname)))
+    return parsed
+  return undefined
 }
 
 /** How many skill names, and how many characters of each, the description shows per agent. */
@@ -497,14 +682,14 @@ type Answer = A2ACodec.Task | A2ACodec.Message
  * input. A card that offers streaming gets a stream, followed again if it drops before the task settles; others get
  * a blocking send. A task still running when the call times out or is interrupted is cancelled on the remote.
  */
-function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: Duration.Input) {
+function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: Duration.Input, push: Push) {
   const known: { id?: string } = {}
   const wait = Effect.gen(function* () {
     if (!target.card.capabilities?.streaming) {
       const answer = yield* A2AClient.send(target, input)
       if ("parts" in answer || settled(answer)) return answer
       known.id = answer.id
-      return yield* poll(target, answer.id)
+      return yield* poll(target, answer.id, push)
     }
     const streamed = yield* A2AClient.stream(target, input).pipe(
       Stream.tap((event) =>
@@ -519,7 +704,7 @@ function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: 
     if (streamed && ("parts" in streamed || settled(streamed))) return streamed
     if (!known.id)
       return yield* new A2AClient.RequestError({ message: `${target.card.name} ended its stream without a task` })
-    return yield* follow(target, known.id)
+    return yield* follow(target, known.id, push)
   })
   return wait.pipe(
     Effect.onInterrupt(() =>
@@ -539,17 +724,50 @@ function deliver(target: A2AClient.Target, input: A2AClient.SendInput, timeout: 
 
 /**
  * Waits for a running task to settle. A card that offers streaming is subscribed to first; a 0.3 resubscription
- * doesn't start with the task, so its events aren't kept: once it ends, or if the agent refuses it, the task is read,
- * and polled until it settles.
+ * doesn't start with the task, so its events aren't kept: once it ends, or if the agent refuses it, the task is read
+ * until it settles.
  */
-const follow = (target: A2AClient.Target, id: string) =>
+const follow = (target: A2AClient.Target, id: string, push: Push) =>
   (target.card.capabilities?.streaming
     ? A2AClient.subscribe(target, id).pipe(Stream.runDrain, Effect.ignore)
     : Effect.void
-  ).pipe(Effect.andThen(poll(target, id)))
+  ).pipe(Effect.andThen(poll(target, id, push)))
 
-const poll = (target: A2AClient.Target, id: string) =>
-  A2AClient.get(target, { id }).pipe(Effect.repeat({ schedule: Schedule.spaced("2 seconds"), until: settled }))
+/**
+ * A webhook for one task, removed with the scope: an effect that waits for the agent's next push, or undefined when
+ * the agent won't push.
+ */
+type Push = (target: A2AClient.Target, id: string) => Effect.Effect<Effect.Effect<void> | undefined, never, Scope.Scope>
+
+/** How often a running task is read when the agent doesn't push. */
+const POLL_INTERVAL = Duration.seconds(2)
+/** How often a task is read anyway while waiting on pushes, in case one is lost. */
+const PUSH_FALLBACK = Duration.seconds(30)
+/** The same for a task followed in the background, which nobody is waiting on. */
+const BACKGROUND_FALLBACK = Duration.minutes(5)
+
+/** Reads a task until it settles, every couple of seconds, or on each push the agent sends. */
+const poll = (target: A2AClient.Target, id: string, push: Push) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const next = yield* push(target, id)
+      return yield* read(
+        target,
+        id,
+        next ? next.pipe(Effect.timeout(PUSH_FALLBACK), Effect.ignore) : Effect.sleep(POLL_INTERVAL),
+      )
+    }),
+  )
+
+/**
+ * Reads a task until it settles, with `between` between reads. A push only wakes the reader: the task always comes
+ * from the agent itself, so a push can't forge it.
+ */
+const read = (target: A2AClient.Target, id: string, between: Effect.Effect<void>) =>
+  A2AClient.get(target, { id }).pipe(
+    Effect.tap((task) => (settled(task) ? Effect.void : between)),
+    Effect.repeat({ until: settled }),
+  )
 
 /** Tasks per a2a_task list page. */
 const LIST_PAGE_SIZE = 20
