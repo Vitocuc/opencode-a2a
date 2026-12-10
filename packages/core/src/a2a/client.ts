@@ -31,6 +31,7 @@ import type { ConfigA2A } from "@opencode/schema/config/a2a"
 import { Effect, Schema, Stream } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { A2ACodec } from "./codec.js"
+import { A2AGuard } from "./guard.js"
 
 /**
  * OpenCode's A2A client: a thin Effect wrapper around `@a2a-js/sdk`'s client, which speaks 1.0 and, through its
@@ -55,6 +56,10 @@ export interface Remote {
   readonly headers?: Readonly<Record<string, string>>
   /** Credentials for a security scheme of the card, also sent with every request. */
   readonly auth?: ConfigA2A.Auth
+  /** A client certificate for mutual TLS, and a CA for an agent with a private one. */
+  readonly tls?: ConfigA2A.Tls
+  /** Origins besides the URL's that may receive the headers, credentials and client certificate. */
+  readonly origins?: readonly string[]
   /** URIs of A2A extensions to ask the agent to use. */
   readonly extensions?: readonly string[]
   /** A JSON Web Key Set URL. When set, the card must be signed with one of its keys. */
@@ -82,7 +87,7 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
 ): Effect.fn.Return<Target, RequestError> {
   const fetch = yield* FetchHttpClient.Fetch
   // One fetch for the card and the calls, so an OAuth2 token is shared between them.
-  const fetchImpl = agentFetch(fetch, remote)
+  const fetchImpl = yield* agentFetch(fetch, remote)
   const resolver = new DefaultAgentCardResolver({ fetchImpl, legacyCompat })
   const resolved = yield* Effect.tryPromise({
     // A URL with a path is the card itself; a bare host gets the well-known path.
@@ -121,7 +126,7 @@ export const discover = Effect.fn("A2AClient.discover")(function* (
 export const connect: (remote: Remote, card: Card) => Effect.Effect<Target, RequestError> = Effect.fn(
   "A2AClient.connect",
 )(function* (remote, card) {
-  return yield* connectWith(agentFetch(yield* FetchHttpClient.Fetch, remote), remote, card)
+  return yield* connectWith(yield* agentFetch(yield* FetchHttpClient.Fetch, remote), remote, card)
 })
 
 function connectWith(fetchImpl: typeof globalThis.fetch, remote: Remote, card: Card) {
@@ -306,20 +311,28 @@ function decodeTask(target: Target, json: unknown) {
 /**
  * OpenCode's fetch with the agent's configured headers and credentials, which the SDK's call interceptors would not
  * add to the card request, and the response size cap. Headers the SDK sets, such as `A2A-Version`, win over
- * configured ones.
+ * configured ones. Everything the user configured stays within the agent's origins, whatever the card says.
  */
-function agentFetch(fetch: typeof globalThis.fetch, remote: Remote): typeof globalThis.fetch {
-  const plain = limited(fetch)
-  const configured = Object.assign(
-    (input: string | URL | Request, init?: RequestInit) => {
-      const headers = new Headers(remote.headers)
-      new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
-      return plain(input, { ...init, headers })
-    },
-    { preconnect: fetch.preconnect },
+function agentFetch(fetch: typeof globalThis.fetch, remote: Remote) {
+  return Effect.tryPromise({
+    try: () => A2AGuard.loadTls(remote.tls),
+    catch: (error) => toError(remote.url, error),
+  }).pipe(
+    Effect.map((tls) => {
+      const plain = limited(fetch)
+      const guarded = A2AGuard.fetch(plain, A2AGuard.policy(remote, tls))
+      const configured = Object.assign(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const headers = new Headers(remote.headers)
+          new Headers(init?.headers).forEach((value, key) => headers.set(key, value))
+          return guarded(input, { ...init, headers })
+        },
+        { preconnect: fetch.preconnect },
+      )
+      if (!remote.auth) return configured
+      return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, plain))
+    }),
   )
-  if (!remote.auth) return configured
-  return createAuthenticatingFetchWithRetry(configured, authentication(remote.auth, plain))
 }
 
 /** OpenCode's fetch with the response size cap, and without Bun's request timeout. */
@@ -363,8 +376,13 @@ function authentication(auth: ConfigA2A.Auth, fetch: typeof globalThis.fetch): A
 }
 
 async function requestToken(auth: Extract<ConfigA2A.Auth, { type: "oauth2" }>, fetch: typeof globalThis.fetch) {
-  const response = await fetch(auth.tokenUrl, {
+  const url = new URL(auth.tokenUrl)
+  if (url.protocol !== "https:" && !A2AGuard.isLoopback(url.hostname))
+    throw new Error(`Refused to send the OAuth2 client secret to ${url.origin} without TLS; use https`)
+  const response = await fetch(url, {
     method: "POST",
+    // The client secret goes to the configured token endpoint only.
+    redirect: "error",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       accept: "application/json",

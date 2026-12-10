@@ -48,6 +48,7 @@ test("proposes credentials for the first security scheme it supports, as environ
     auth: { type: "bearer", token: "{env:A2A_TRANSLATOR_TOKEN}" },
     environment: ["A2A_TRANSLATOR_TOKEN"],
     unsupported: [],
+    mutualTls: false,
   })
   expect(
     ConfigA2A.proposeAuth("my agent", {
@@ -58,6 +59,7 @@ test("proposes credentials for the first security scheme it supports, as environ
     auth: { type: "apiKey", header: "X-API-Key", key: "{env:A2A_MY_AGENT_API_KEY}" },
     environment: ["A2A_MY_AGENT_API_KEY"],
     unsupported: ["sso"],
+    mutualTls: false,
   })
   expect(ConfigA2A.proposeAuth("b", { basic: { httpAuthSecurityScheme: { scheme: "Basic" } } }).auth).toEqual({
     type: "basic",
@@ -82,6 +84,7 @@ test("proposes credentials for the first security scheme it supports, as environ
     },
     environment: ["A2A_O_CLIENT_ID", "A2A_O_CLIENT_SECRET"],
     unsupported: [],
+    mutualTls: false,
   })
   // A key in a query parameter, and an OAuth2 flow that needs a person to sign in, aren't supported.
   expect(
@@ -89,7 +92,11 @@ test("proposes credentials for the first security scheme it supports, as environ
       query: { apiKeySecurityScheme: { name: "key", location: "query" } },
       code: { type: "oauth2", flows: { authorizationCode: { authorizationUrl: "a", tokenUrl: "t", scopes: {} } } },
     }),
-  ).toEqual({ auth: undefined, environment: [], unsupported: ["query", "code"] })
+  ).toEqual({ auth: undefined, environment: [], unsupported: ["query", "code"], mutualTls: false })
+  // A client certificate is the user's to configure, so mutual TLS is flagged rather than proposed.
+  expect(
+    ConfigA2A.proposeAuth("m", { cert: { mtlsSecurityScheme: {} }, legacy: { type: "mutualTLS" } }),
+  ).toEqual({ auth: undefined, environment: [], unsupported: [], mutualTls: true })
 })
 
 test("names the agent after its card", () => {

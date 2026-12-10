@@ -29,12 +29,16 @@ export default Runtime.handler(
     const proposal =
       Object.keys(headers).length === 0
         ? ConfigA2A.proposeAuth(name, card.card.securitySchemes ?? {})
-        : { auth: undefined, environment: [], unsupported: [] }
+        : { auth: undefined, environment: [], unsupported: [], mutualTls: false }
     process.stdout.write(describe(name, input.url, card) + EOL)
     if (proposal.auth) process.stdout.write(`Auth:     ${proposal.auth.type}${EOL}`)
     if (!proposal.auth && proposal.unsupported.length > 0)
       process.stdout.write(
         `Warning: the card asks for authentication OpenCode can't set up (${proposal.unsupported.join(", ")}). Add it with --header <Header>=<ENV_VAR>.${EOL}`,
+      )
+    if (proposal.mutualTls)
+      process.stdout.write(
+        `The card asks for mutual TLS: set tls.cert and tls.key (absolute paths, the key chmod 600) in the agent's config.${EOL}`,
       )
     if (!input.yes) {
       if (!process.stdin.isTTY) return yield* Effect.fail(new Error("Not a terminal: pass --yes to add the agent"))

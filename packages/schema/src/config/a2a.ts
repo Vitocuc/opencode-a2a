@@ -33,6 +33,26 @@ export const Auth = Schema.Union([
 })
 export type Auth = typeof Auth.Type
 
+/** Files for TLS to the agent: a client certificate for mutual TLS, and a CA for agents with a private one. */
+export const Tls = Schema.Struct({
+  cert: Schema.String.pipe(optional).annotate({
+    description: "Absolute path (or ~/path) of the client certificate, PEM, for agents that ask for mutual TLS",
+  }),
+  key: Schema.String.pipe(optional).annotate({
+    description:
+      "Absolute path (or ~/path) of the client certificate's private key, PEM. It must not be readable by other users (chmod 600)",
+  }),
+  passphrase: secret("The private key's passphrase, if it has one").pipe(optional),
+  ca: Schema.String.pipe(optional).annotate({
+    description:
+      "Absolute path (or ~/path) of the CA certificates, PEM, that sign the agent's server certificate. They replace the system's CAs for this agent",
+  }),
+}).annotate({
+  identifier: "ConfigA2A.Tls",
+  description: "TLS files for this agent. Certificate checks are never turned off: a private CA goes in ca",
+})
+export type Tls = typeof Tls.Type
+
 export class Agent extends Schema.Class<Agent>("ConfigA2A.Agent")({
   url: Schema.String.annotate({
     description:
@@ -45,6 +65,11 @@ export class Agent extends Schema.Class<Agent>("ConfigA2A.Agent")({
     description: "Headers sent with every request to the agent",
   }),
   auth: Auth.pipe(optional),
+  tls: Tls.pipe(optional),
+  origins: Schema.Array(Schema.String).pipe(optional).annotate({
+    description:
+      "Other origins, such as https://api.example.com, that may receive this agent's headers, credentials and client certificate. They otherwise go only to the origin of url, and only over HTTPS (or to localhost)",
+  }),
   extensions: Schema.Array(Schema.String).pipe(optional).annotate({
     description: "URIs of A2A extensions to ask the agent to use on every request",
   }),
@@ -92,11 +117,16 @@ const Scheme = Schema.Union([
   Schema.Struct({ type: Schema.Literal("oauth2"), flows: Schema.Struct({ clientCredentials: ClientCredentials }) }),
 ])
 
+const MutualTls = Schema.Union([
+  Schema.Struct({ mtlsSecurityScheme: Schema.Unknown }),
+  Schema.Struct({ type: Schema.Literal("mutualTLS") }),
+])
+
 /**
  * The `auth` entry for the first security scheme in a card that OpenCode supports, with each secret as an
  * `{env:VAR}` reference named after the agent, and the variables the user has to set. `unsupported` names the
- * schemes it skipped, such as OpenID Connect, mutual TLS, an API key outside a header, or an OAuth2 flow that needs
- * a person to sign in.
+ * schemes it skipped, such as an API key outside a header or an OAuth2 flow that needs a person to sign in.
+ * `mutualTls` says the card asks for a client certificate, which the user configures under `tls`.
  */
 export function proposeAuth(name: string, securitySchemes: Readonly<Record<string, unknown>>) {
   const prefix = `A2A_${name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`
@@ -108,6 +138,8 @@ export function proposeAuth(name: string, securitySchemes: Readonly<Record<strin
     ),
   }))
   const chosen = proposals.find((proposal) => proposal.auth)?.auth
+  // A client certificate can't be proposed: only the user knows where theirs is.
+  const mutualTls = Object.values(securitySchemes).some((value) => Schema.is(MutualTls)(value))
   return {
     auth: chosen,
     environment: chosen
@@ -115,7 +147,10 @@ export function proposeAuth(name: string, securitySchemes: Readonly<Record<strin
           typeof value === "string" ? [...value.matchAll(/\{env:([^}]+)\}/g)].map((match) => match[1]!) : [],
         )
       : [],
-    unsupported: proposals.filter((proposal) => !proposal.auth).map((proposal) => proposal.key),
+    unsupported: proposals
+      .filter((proposal) => !proposal.auth && !Schema.is(MutualTls)(securitySchemes[proposal.key]))
+      .map((proposal) => proposal.key),
+    mutualTls,
   }
 }
 

@@ -260,6 +260,7 @@ export const Plugin = {
                   environment,
                   ...(proposal.auth ? { auth: proposal.auth.type } : {}),
                   ...(proposal.unsupported.length > 0 ? { unsupported: proposal.unsupported } : {}),
+                  ...(proposal.mutualTls ? { mutualTls: true } : {}),
                 },
                 ...Permission.invocation(context),
               })
@@ -296,6 +297,11 @@ export const Plugin = {
                   `Added the A2A agent "${added}" to the global config. Call it with the a2a tool (agent: "${added}").`,
                   ...(environment.length > 0
                     ? [`It needs authentication: ask the user to set ${environment.join(" and ")} before calling it.`]
+                    : []),
+                  ...(proposal.mutualTls
+                    ? [
+                        "Its card asks for mutual TLS: the user has to set tls.cert and tls.key (absolute paths, the key chmod 600) in the agent's config.",
+                      ]
                     : []),
                   ...(!proposal.auth && proposal.unsupported.length > 0
                     ? [
@@ -429,7 +435,15 @@ export const Plugin = {
 }
 
 function remote(agent: ConfigA2A.Agent): A2AClient.Remote {
-  return { url: agent.url, headers: agent.headers, auth: agent.auth, extensions: agent.extensions, jwks: agent.jwks }
+  return {
+    url: agent.url,
+    headers: agent.headers,
+    auth: agent.auth,
+    tls: agent.tls,
+    origins: agent.origins,
+    extensions: agent.extensions,
+    jwks: agent.jwks,
+  }
 }
 
 /** Cards and clients are kept per remote, so a config change to an agent's URL or credentials reads its card again. */
